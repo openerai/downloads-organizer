@@ -365,7 +365,7 @@ try {
     foreach ($size in @($originalSize,[Drawing.Size]::new(1050,680),$Form.MinimumSize,$originalSize)) {
         $Form.Size = $size
         $Form.PerformLayout()
-        foreach ($action in $BtnUpdate,$BtnProfile,$BtnUndo,$BtnOpen) {
+        foreach ($action in $BtnOrganize,$BtnSearch,$BtnUpdate,$BtnProfile,$BtnUndo,$BtnOpen) {
             $null = $action.Handle
             Assert-Equal ($Subtitle.Bounds.IntersectsWith($action.Bounds)) $false
             Assert-Equal ($Title.Bounds.IntersectsWith($action.Bounds)) $false
@@ -451,6 +451,128 @@ try {
     Install-AppUpdate $appDir $mismatch.Info $mismatch.Bytes
     Assert-Equal (Get-FileHash -LiteralPath "$app.bak").Hash $next.Info.Sha256
     Assert-Equal ([IO.File]::ReadAllText($stamp).Trim()) '1.5.2'
+    # Exercise only the local search engine in this isolated fixture.
+    $searchFixture = Join-Path $root 'search'
+    $searchNested = Join-Path $searchFixture '작업 기록'
+    [void][IO.Directory]::CreateDirectory($searchNested)
+    foreach ($sampleName in '작업 기록\회계 보고서.PDF','작업 기록\회계 중간 보고서.pdf','작업 기록\자료.csv','페이지.pdf.txt','notes') {
+        [IO.File]::WriteAllText((Join-Path $searchFixture $sampleName),'contentOnlyToken')
+    }
+    $localTestIndex = [JournalUI.LocalIndex]::new()
+    function Start-TestIndex($scope) {
+        $localTestIndex.Start([string[]]@($scope))
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($localTestIndex.IsIndexing) {
+            if ($clock.ElapsedMilliseconds -gt 5000) { throw 'Local indexing timed out' }
+            Start-Sleep -Milliseconds 5
+        }
+        Assert-Equal $localTestIndex.Warning $null
+    }
+    function Read-TestPage($query,$limit=20,$offset=0) {
+        $localTestIndex.Search($query,$limit,$offset)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($null -eq ($page = $localTestIndex.Poll())) {
+            if ($clock.ElapsedMilliseconds -gt 5000) { throw "Local search timed out for $query" }
+            Start-Sleep -Milliseconds 5
+        }
+        Assert-Equal $page.Error $null
+        Assert-Equal ($localTestIndex.Poll()) $null
+        return $page
+    }
+    try {
+        Start-TestIndex $searchFixture
+        Assert-Equal $localTestIndex.Indexed 6
+        Assert-Equal (Read-TestPage 'file:').Total 5
+        Assert-Equal (Read-TestPage 'folder: 작업').Folders[0] $true
+        Assert-Equal (Read-TestPage '회계 보고서').Total 2
+        Assert-Equal (Read-TestPage '"회계 보고서"').Paths[0] "$searchNested\회계 보고서.PDF"
+        Assert-Equal (Read-TestPage 'ext:pdf;CSV').Total 3
+        Assert-Equal (Read-TestPage '*.pdf').Total 2
+        Assert-Equal (Read-TestPage 'path: 작업 ext:csv').Total 1
+        Assert-Equal (Read-TestPage '작업 ext:csv').Total 0
+        Assert-Equal (Read-TestPage 'contentOnlyToken').Total 0
+        $secondPage = Read-TestPage '*' 2 4
+        Assert-Equal $secondPage.Offset 4
+        Assert-Equal $secondPage.Paths.Length 2
+        Assert-Equal $secondPage.Total 6
+        $localTestIndex.Search('notes',20)
+        Assert-Equal (Read-TestPage '자료').Paths[0] "$searchNested\자료.csv"
+        Start-TestIndex $searchNested
+        Assert-Equal (Read-TestPage 'notes').Total 0
+        if (!$SkipJunctionTest -and [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') {
+            $searchJunction = Join-Path $searchFixture 'linked'
+            $null = New-Item -ItemType Junction -Path $searchJunction -Target $searchNested -ErrorAction Stop
+            try {
+                Start-TestIndex $searchFixture
+                Assert-Equal (Read-TestPage '자료').Total 1
+                Start-TestIndex $searchJunction
+                Assert-Equal $localTestIndex.Indexed 0
+            } finally { [IO.Directory]::Delete($searchJunction,$false) }
+        }
+    } finally { $localTestIndex.Dispose() }
+    Assert-Equal $localTestIndex.IsIndexing $false
+    # The same typed text must be literal on the Everything side, not a content command.
+    Assert-Equal ([JournalUI.SearchFilter]::new('content:secret').ForEverything()) '"content:secret"'
+    Assert-Equal ([JournalUI.SearchFilter]::new('자료 *.pdf').ForEverything()) 'file: ext:pdf "자료"'
+    Assert-Equal ([JournalUI.SearchFilter]::new('path: 작업').ForEverything()) 'path:"작업"'
+    # Search controls use an independent plan. Never call the PC-wide engine during tests.
+    function Wait-SearchResult {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($script:Find.Waiting) {
+            Read-SearchPage
+            if ($timer.ElapsedMilliseconds -gt 5000) { throw 'Search panel timed out' }
+            Start-Sleep -Milliseconds 5
+        }
+    }
+    $selectedBefore=$List.CheckedItems.Count
+    $originalFolder=$script:Downloads
+    $null=$FindRows.Handle
+    Set-SearchView $true
+    Assert-Equal $script:Find.Engine $null
+    Reset-SearchScope $searchFixture
+    $FindInput.Text='회계'
+    Start-NameSearch
+    Wait-SearchResult
+    Assert-Equal $FindRows.Items.Count 2
+    $FindRows.Items[0].Selected=$true
+    Assert-Equal (Get-SearchSelection).Parent $searchNested
+    $FindInput.Text='이름없는항목'
+    Start-NameSearch
+    Wait-SearchResult
+    Assert-Equal $FindRows.Items.Count 0
+    Assert-Equal $FindReveal.Enabled $false
+    $FindInput.Text='자료'
+    Start-NameSearch
+    Wait-SearchResult
+    Assert-Equal $FindRows.Items.Count 1
+    Assert-Equal $script:Downloads $originalFolder
+    foreach ($sz in @($Form.MinimumSize,$originalSize)) {
+        $Form.Size=$sz
+        $Form.PerformLayout()
+        $FindPanel.PerformLayout()
+        Assert-Equal ($FindPath.Bounds.IntersectsWith($FindConnect.Bounds)) $false
+        Assert-Equal ($FindNext.Bounds.IntersectsWith($FindCopy.Bounds)) $false
+        Assert-Equal ($BtnSearch.Bounds.IntersectsWith($BtnFindFolder.Bounds)) $false
+        Assert-Equal ($FindBox.Bounds.IntersectsWith($FindPC.Bounds)) $false
+    }
+    $FindInput.Text=''
+    $script:Find.Kind=4
+    Start-NameSearch
+    Wait-SearchResult
+    # Two PDFs, a CSV and a TXT file.
+    Assert-Equal $FindRows.Items.Count 4
+    Assert-Equal (($FindRows.Items | ForEach-Object { $_.SubItems[2].Text } | Sort-Object) -join ',') 'CSV,PDF,PDF,TXT'
+    $completedIndex=$script:Find.Engine
+    Set-SearchView $false
+    Set-SearchView $true
+    Wait-SearchResult
+    Assert-Equal $script:Find.Engine $completedIndex
+    Set-SearchView $false
+    Stop-SearchIndex
+    Assert-Equal $script:Find.Engine $null
+    Assert-Equal $List.CheckedItems.Count $selectedBefore
+    Assert-Equal $script:Downloads $originalFolder
+    Assert-Equal ([IO.File]::Exists("$searchNested\자료.csv")) $true
     'PASS'
 } finally {
     $Form.Dispose()

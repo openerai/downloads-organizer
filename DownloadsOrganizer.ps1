@@ -1,4 +1,4 @@
-﻿# 다운로드 정리 - 이미지/영상/오디오를 모델 종류별로 세분화
+﻿# 파일바로 - 빠른 파일 검색과 폴더별 정리
 # 삭제 없음 / 미리보기 후 실행 / 이동 내역 CSV 기록 / 마지막 정리 되돌리기 지원
 
 param([switch]$LibraryOnly, [switch]$NoShow, [string]$UpdateSignal)
@@ -9,12 +9,12 @@ trap {
     if ($LibraryOnly -or $NoShow -or $UpdateSignal) { throw $_ }
     $errText = $_.Exception.Message + "`r`n" + $_.ScriptStackTrace
     try {
-        $logPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '다운로드정리-오류로그.txt'
+        $logPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '파일바로-오류로그.txt'
         $errText | Set-Content -LiteralPath $logPath -Encoding UTF8
     } catch { }
     [void][System.Windows.Forms.MessageBox]::Show(
         "실행 중 오류가 났어요. 바탕화면에 오류로그를 남겼어요.`r`n`r`n" + $_.Exception.Message,
-        '다운로드 정리 오류')
+        '파일바로 오류')
     break
 }
 
@@ -1130,7 +1130,7 @@ function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
 }
 
 # Keep the manifest and the executable separate. Never accept a download URL from JSON.
-$script:Version = '1.5.1'
+$script:Version = '1.6.0'
 $script:UpdateBase = 'https://raw.githubusercontent.com/openerai/downloads-organizer'
 function Test-NewVersion([string]$RemoteVersion,[string]$LocalVersion) {
     return [version]$RemoteVersion -gt [version]$LocalVersion
@@ -1253,12 +1253,37 @@ function Install-AppUpdate($AppDir,$Info,[byte[]]$Bytes) {
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 
+function Test-OrganizerShortcut([string]$Path,[string]$InstallDir) {
+    if (![IO.File]::Exists($Path) -or ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+        $target = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $launcher = Join-Path $InstallDir 'Launcher.ps1'
+        $argsTail = '-ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $launcher + '"'
+        return $link.TargetPath -eq $target -and $link.WorkingDirectory -eq $InstallDir -and
+            $link.Arguments -in @("-NoProfile -STA $argsTail","-NoProfile $argsTail")
+    } catch { return $false }
+}
+
+function Rename-OrganizerShortcut([string]$InstallDir,[string]$Desktop = [Environment]::GetFolderPath('Desktop')) {
+    if (!$Desktop -or !$InstallDir) { return }
+    $oldPath = Join-Path $Desktop '다운로드 정리.lnk'
+    $newPath = Join-Path $Desktop '파일바로.lnk'
+    if (!(Test-Path -LiteralPath $newPath) -and (Test-OrganizerShortcut $oldPath $InstallDir)) {
+        Rename-Item -LiteralPath $oldPath -NewName '파일바로.lnk' -ErrorAction Stop
+    }
+}
+
 if ($LibraryOnly) { return }
 
 # Journal palette and native controls. Keep the launcher update self-contained.
 if (!('JournalUI.Pill' -as [type])) {
 Add-Type -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
 using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -1357,6 +1382,542 @@ namespace JournalUI {
             PaintKit.Label(e.Graphics,e.SubItem.Text,Font,r,color,e.ColumnIndex==4);
         }
     }
+    public sealed class SearchPage {
+        public string[] Paths;
+        public bool[] Folders;
+        public int Total, Offset;
+        public bool Partial;
+        public string Error;
+    }
+
+    // A small common query language. Never forward arbitrary Everything expressions.
+    public sealed class SearchFilter {
+        readonly List<string> terms = new List<string>();
+        readonly List<string[]> groups = new List<string[]>();
+        bool files, folders, path, all;
+        public bool Empty { get { return !all && !files && !folders && groups.Count==0 && terms.Count==0; } }
+        public SearchFilter(string query) {
+            var word = new System.Text.StringBuilder();
+            bool quoted=false;
+            foreach (char ch in query ?? "") {
+                if(ch=='"') { quoted=!quoted; continue; }
+                if(Char.IsWhiteSpace(ch) && !quoted) { Add(word.ToString()); word.Length=0; }
+                else if(!Char.IsControl(ch)) word.Append(ch);
+            }
+            Add(word.ToString());
+        }
+        void Add(string term) {
+            if(term.Length==0) return;
+            if(term=="*") { all=true; return; }
+            if(term.Equals("file:",StringComparison.OrdinalIgnoreCase)) { files=true; return; }
+            if(term.Equals("folder:",StringComparison.OrdinalIgnoreCase)) { folders=true; return; }
+            if(term.Equals("path:",StringComparison.OrdinalIgnoreCase)) { path=true; return; }
+            string ext=term.StartsWith("ext:",StringComparison.OrdinalIgnoreCase) ? term.Substring(4)
+                : term.StartsWith("*.",StringComparison.Ordinal) ? term.Substring(2) : "";
+            if(ext.Length>0 && System.Text.RegularExpressions.Regex.IsMatch(ext,@"^[\p{L}0-9_+-]+(;[\p{L}0-9_+-]+)*$")) {
+                string[] suffixes=ext.Split(';');
+                for(int i=0;i<suffixes.Length;i++) suffixes[i]="."+suffixes[i];
+                groups.Add(suffixes);
+                return;
+            }
+            if(term.IndexOf('\\')>=0 || term.IndexOf('/')>=0) path=true;
+            terms.Add(term.Replace('/','\\'));
+        }
+        public bool Matches(string name,string parent,bool folder) {
+            if(folder ? files || groups.Count>0 : folders) return false;
+            foreach(string[] group in groups) {
+                bool ok=false;
+                foreach(string ext in group) if(name.EndsWith(ext,StringComparison.OrdinalIgnoreCase)) { ok=true; break; }
+                if(!ok) return false;
+            }
+            string full=null;
+            foreach (string word in terms) {
+                if(name.IndexOf(word,StringComparison.OrdinalIgnoreCase)>=0) continue;
+                if(!path) return false;
+                if(parent.IndexOf(word,StringComparison.OrdinalIgnoreCase)>=0) continue;
+                if(word.IndexOf('\\')<0) return false;
+                if(full==null) full=parent.TrimEnd('\\')+"\\"+name;
+                if(full.IndexOf(word,StringComparison.OrdinalIgnoreCase)<0) return false;
+            }
+            return !Empty;
+        }
+        public string ForEverything() {
+            var tokens = new List<string>();
+            if(files || groups.Count>0) tokens.Add("file:");
+            if(folders) tokens.Add("folder:");
+            foreach(string[] group in groups) {
+                string[] fields=new string[group.Length];
+                for(int i=0;i<fields.Length;i++) fields[i]=group[i].Substring(1);
+                tokens.Add("ext:"+String.Join(";",fields));
+            }
+            foreach(string word in terms) {
+                // Only literal words and our own modifiers may reach the IPC provider.
+                tokens.Add((path ? "path:" : "")+"\""+word+"\"");
+            }
+            return tokens.Count==0 && all ? "*" : String.Join(" ",tokens.ToArray());
+        }
+    }
+
+    public sealed class SearchField : Panel {
+        public readonly TextBox Input = new TextBox();
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string text);
+        public SearchField() {
+            DoubleBuffered=true;
+            BackColor=PaintKit.Bg;
+            Input.BorderStyle=BorderStyle.None;
+            Input.ForeColor=PaintKit.Ink;
+            Input.BackColor=PaintKit.Panel;
+            Input.MaxLength=400;
+            Input.AccessibleName="파일이나 폴더 이름";
+            Input.GotFocus+=delegate {Invalidate();};
+            Input.LostFocus+=delegate {Invalidate();};
+            Input.HandleCreated+=delegate {SendMessage(Input.Handle,0x1501,new IntPtr(1),"파일명, 폴더명 또는 확장자 검색");};
+            Controls.Add(Input);
+            Click+=delegate {Input.Focus();};
+        }
+        protected override void OnLayout(LayoutEventArgs e) {
+            base.OnLayout(e);
+            if(Input!=null) Input.SetBounds(48,(Height-Input.PreferredHeight)/2,Math.Max(16,Width-68),Input.PreferredHeight);
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var round=PaintKit.Round(Rectangle.Inflate(ClientRectangle,-1,-1),24))
+            using(var bg=new SolidBrush(PaintKit.Panel))
+            using(var edge=new Pen(Input.Focused ? PaintKit.Lavender : PaintKit.Bar,1.5f))
+            using(var ink=new Pen(PaintKit.Lavender,2f)) {
+                g.FillPath(bg,round); g.DrawPath(edge,round);
+                g.DrawEllipse(ink,18,Height/2-9,14,14);
+                g.DrawLine(ink,30,Height/2+3,36,Height/2+9);
+            }
+        }
+    }
+
+    public sealed class SearchRows : ListView {
+        public SearchRows() {
+            DoubleBuffered=true; OwnerDraw=true; View=View.Details;
+            BackColor=PaintKit.Panel; ForeColor=PaintKit.Ink; BorderStyle=BorderStyle.None;
+            FullRowSelect=true; HideSelection=false; MultiSelect=false; HeaderStyle=ColumnHeaderStyle.None;
+            ShowItemToolTips=true;
+            Columns.Add("이름"); Columns.Add("위치"); Columns.Add("종류");
+            SmallImageList=new ImageList();
+            SmallImageList.ImageSize=new Size(1,38);
+        }
+        public void Display(SearchPage page) {
+            string selected=SelectedItems.Count==1 ? SelectedItems[0].ToolTipText : null;
+            BeginUpdate();
+            try {
+                Items.Clear();
+                if(page==null) return;
+                var rows=new ListViewItem[page.Paths.Length];
+                int index=-1;
+                for(int i=0;i<rows.Length;i++) {
+                    string path=page.Paths[i];
+                    int split=path.LastIndexOf('\\');
+                    string name=split==path.Length-1 ? path : path.Substring(split+1);
+                    string parent=split<0 ? "" : path.Substring(0,split==2 ? 3 : split);
+                    int dot=name.LastIndexOf('.');
+                    string kind=page.Folders[i] ? "폴더" : (dot<=0 || dot==name.Length-1 ? "파일" : name.Substring(dot+1).ToUpperInvariant());
+                    var row=new ListViewItem(new[] {name,parent,kind});
+                    row.ToolTipText=path; row.Tag=page.Folders[i];
+                    if(path==selected) index=i;
+                    rows[i]=row;
+                }
+                Items.AddRange(rows);
+                if(index>=0) { Items[index].Selected=true; Items[index].Focused=true; Items[index].EnsureVisible(); }
+            } finally { EndUpdate(); }
+        }
+        protected override void OnDrawItem(DrawListViewItemEventArgs e) {}
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e) {
+            var r=e.Bounds;
+            if(e.ColumnIndex==0) r.Width=Columns[0].Width;
+            using(var b=new SolidBrush(e.Item.Selected ? PaintKit.Hex("#423455") : PaintKit.Panel))
+                e.Graphics.FillRectangle(b,r);
+            using(var p=new Pen(PaintKit.Bar))e.Graphics.DrawLine(p,r.Left,r.Bottom-1,r.Right,r.Bottom-1);
+            r.Inflate(-12,0);
+            var color=e.ColumnIndex==0 ? PaintKit.Ink : e.ColumnIndex==1 ? PaintKit.Soft : PaintKit.Lavender;
+            PaintKit.Label(e.Graphics,e.SubItem.Text,Font,r,color);
+        }
+        protected override void Dispose(bool disposing) {
+            if(disposing && SmallImageList!=null) { var list=SmallImageList; SmallImageList=null; list.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    // One in-memory index per search scope. Publish immutable chunks so neither
+    // filename enumeration nor filtering ever runs under the UI thread's lock.
+    public sealed class LocalIndex : IDisposable {
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct FindData {
+            public uint Attributes;
+            public uint CreatedLo, CreatedHi, AccessLo, AccessHi, ModifiedLo, ModifiedHi;
+            public uint SizeHi, SizeLo, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=14)] public string ShortName;
+        }
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+        static extern IntPtr FindFirstFileExW(string pattern,int level,out FindData data,int op,IntPtr filter,int flags);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+        static extern bool FindNextFileW(IntPtr handle,out FindData data);
+        [DllImport("kernel32.dll")]
+        static extern bool FindClose(IntPtr handle);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+        static extern uint GetFileAttributesW(string path);
+
+        struct Entry {
+            public string Name, Parent;
+            public bool Folder;
+        }
+        static string Join(string parent,string name) {
+            return parent[parent.Length-1]=='\\' ? parent+name : parent+"\\"+name;
+        }
+        static string LongPath(string path) {
+            return path.StartsWith(@"\\",StringComparison.Ordinal) ? @"\\?\UNC\"+path.Substring(2) : @"\\?\"+path;
+        }
+        static bool SafeDirectory(string path) {
+            // Invalid, not a directory, or a reparse point.
+            uint attr = GetFileAttributesW(LongPath(path));
+            return attr!=UInt32.MaxValue && (attr & 0x410)==0x10;
+        }
+        static string Root(string path) {
+            if(String.IsNullOrWhiteSpace(path)) return null;
+            string full=Path.GetFullPath(path), drive=Path.GetPathRoot(full);
+            if(full.StartsWith(@"\\?\",StringComparison.Ordinal) || full.StartsWith(@"\\.\",StringComparison.Ordinal)) return null;
+            if(full.Length>drive.Length) full=full.TrimEnd('\\');
+            // A manually selected directory may itself be inside a junction.
+            for(string p=full; p!=null; p=Path.GetDirectoryName(p)) {
+                if(!SafeDirectory(p)) return null;
+                if(p.Length<=drive.Length) break;
+            }
+            return full;
+        }
+
+        sealed class Session {
+            readonly object gate=new object();
+            readonly List<Entry[]> chunks=new List<Entry[]>();
+            readonly string[] roots;
+            volatile bool stopped;
+            volatile int revision;
+            string query;
+            int limit,offset;
+            SearchPage pending;
+            public volatile bool Indexing=true;
+            public volatile int Indexed,Skipped;
+            public volatile string Warning;
+
+            public Session(string[] scope) {
+                roots=(string[])scope.Clone();
+                new Thread(Build) { IsBackground=true, Priority=ThreadPriority.BelowNormal }.Start();
+                new Thread(Filter) { IsBackground=true }.Start();
+            }
+            public void Stop() {
+                lock(gate) {
+                    stopped=true;
+                    chunks.Clear();
+                    pending=null;
+                    Monitor.PulseAll(gate);
+                }
+            }
+            public void Submit(string value,int count,int start) {
+                lock(gate) {
+                    query=value ?? "";
+                    limit=Math.Max(0,count);
+                    offset=Math.Max(0,start);
+                    pending=null;
+                    revision++;
+                    Monitor.PulseAll(gate);
+                }
+            }
+            public SearchPage Poll() {
+                lock(gate) {
+                    SearchPage page=pending;
+                    pending=null;
+                    return page;
+                }
+            }
+            void Append(Entry[] part,int count) {
+                if(count==0 || stopped) return;
+                if(count!=part.Length) Array.Resize(ref part,count);
+                lock(gate) {
+                    chunks.Add(part);
+                    Indexed+=count;
+                    Monitor.PulseAll(gate);
+                }
+            }
+            void Build() {
+                try {
+                    var queue=new Queue<string>();
+                    var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach(string path in roots) {
+                        if(stopped) return;
+                        string root=null;
+                        try { root=Root(path); } catch(ArgumentException) {} catch(IOException) {} catch(NotSupportedException) {}
+                        if(root==null) { Skipped++; continue; }
+                        if(seen.Add(root)) queue.Enqueue(root);
+                    }
+                    // Avoid unbounded growth on large installations. Includes
+                    // directory queue, UTF-16 names, shared parent paths and rows.
+                    long budget=(IntPtr.Size==8 ? 512L : 128L)*1024*1024;
+                    Entry[] part=new Entry[1024];
+                    int n=0;
+                    Stopwatch timer=Stopwatch.StartNew();
+                    while(queue.Count!=0 && !stopped) {
+                        string dir=queue.Dequeue();
+                        if(!SafeDirectory(dir)) { Skipped++; continue; }
+                        string pattern=LongPath(Join(dir,"*"));
+                        FindData data;
+                        IntPtr h=FindFirstFileExW(pattern,1,out data,0,IntPtr.Zero,2);
+                        if(h==new IntPtr(-1) && Marshal.GetLastWin32Error()==87)
+                            h=FindFirstFileExW(pattern,0,out data,0,IntPtr.Zero,0);
+                        if(h==new IntPtr(-1)) { Skipped++; continue; }
+                        try {
+                            do {
+                                if(stopped) return;
+                                if(data.Name=="." || data.Name=="..") continue;
+                                if((data.Attributes & 0x400)!=0) { Skipped++; continue; }
+                                bool folder=(data.Attributes & 0x10)!=0;
+                                budget-=72+data.Name.Length*2;
+                                if(folder) budget-=48+2*(dir.Length+data.Name.Length+1);
+                                if(budget<0) {
+                                    Append(part,n);
+                                    Warning="메모리 한도로 일부만 색인했습니다. 검색할 폴더를 좁혀 주세요.";
+                                    return;
+                                }
+                                if(folder) queue.Enqueue(Join(dir,data.Name));
+                                part[n++]=new Entry { Name=data.Name, Parent=dir, Folder=folder };
+                                if(n==part.Length || timer.ElapsedMilliseconds>=120) {
+                                    Append(part,n);
+                                    part=new Entry[1024];
+                                    n=0;
+                                    timer.Restart();
+                                }
+                            } while(FindNextFileW(h,out data));
+                            if(Marshal.GetLastWin32Error()!=18) Skipped++;
+                        } finally { FindClose(h); }
+                    }
+                    Append(part,n);
+                } catch(Exception) {
+                    Warning="일부 항목을 색인하지 못했습니다. 검색 범위를 확인해 주세요.";
+                } finally {
+                    lock(gate) { Indexing=false; Monitor.PulseAll(gate); }
+                }
+            }
+            void Publish(int id,SearchPage page) {
+                lock(gate) { if(!stopped && revision==id) pending=page; }
+            }
+            void Filter() {
+                int id=0;
+                while(!stopped) {
+                    int take,skip;
+                    string text;
+                    lock(gate) {
+                        while(!stopped && revision==id) Monitor.Wait(gate);
+                        if(stopped) return;
+                        id=revision;
+                        text=query;
+                        take=limit;
+                        skip=offset;
+                    }
+                    try { RunQuery(id,new SearchFilter(text),take,skip); }
+                    catch(Exception) {
+                        Publish(id,new SearchPage { Paths=new string[0],Folders=new bool[0],Offset=skip,Error="검색어를 확인해 주세요." });
+                    }
+                }
+            }
+            void RunQuery(int id,SearchFilter filter,int take,int skip) {
+                var files=new List<string>();
+                var folders=new List<bool>();
+                int next=0,total=0,last=-1;
+                Stopwatch timer=Stopwatch.StartNew();
+                while(!filter.Empty) {
+                    Entry[] part;
+                    lock(gate) {
+                        while(!stopped && revision==id && next==chunks.Count && Indexing) Monitor.Wait(gate);
+                        if(stopped || id!=revision) return;
+                        if(next==chunks.Count) break;
+                        part=chunks[next++];
+                    }
+                    foreach(Entry e in part) {
+                        if(!filter.Matches(e.Name,e.Parent,e.Folder)) continue;
+                        if(total++<skip || files.Count>=take) continue;
+                        files.Add(Join(e.Parent,e.Name));
+                        folders.Add(e.Folder);
+                    }
+                    if(Indexing && total!=last && ((last<0 && total>0) || timer.ElapsedMilliseconds>=180)) {
+                        Publish(id,new SearchPage { Paths=files.ToArray(),Folders=folders.ToArray(),Total=total,Offset=skip,Partial=true });
+                        last=total;
+                        timer.Restart();
+                    }
+                }
+                Publish(id,new SearchPage { Paths=files.ToArray(),Folders=folders.ToArray(),Total=total,Offset=skip });
+            }
+        }
+
+        readonly object lifetime=new object();
+        volatile Session session;
+        bool disposed;
+        public void Start(string[] roots) {
+            lock(lifetime) {
+                if(disposed) throw new ObjectDisposedException("LocalIndex");
+                if(session!=null) session.Stop();
+                session=new Session(roots ?? new string[0]);
+            }
+        }
+        public void Search(string query,int limit) { Search(query,limit,0); }
+        public void Search(string query,int limit,int offset) {
+            lock(lifetime) {
+                if(session!=null) session.Submit(query,limit,offset);
+            }
+        }
+        public SearchPage Poll() { lock(lifetime) { return session==null ? null : session.Poll(); } }
+        public int Indexed { get { Session s=session; return s==null ? 0 : s.Indexed; } }
+        public int Skipped { get { Session s=session; return s==null ? 0 : s.Skipped; } }
+        public bool IsIndexing { get { Session s=session; return s!=null && s.Indexing; } }
+        public string Warning { get { Session s=session; return s==null ? null : s.Warning; } }
+        public void Dispose() {
+            lock(lifetime) {
+                disposed=true;
+                if(session!=null) { session.Stop(); session=null; }
+            }
+        }
+    }
+
+    // Everything SDK 1.4.1+ QUERY2W. No external DLL or background service is installed.
+    // https://www.voidtools.com/support/everything/sdk/ipc/
+    public sealed class EverythingIndex : NativeWindow, IDisposable {
+        const int CopyData = 0x004A, Query2W = 18, RequestFullPath = 4;
+        const int MaxBytes = 16 * 1024 * 1024;
+        const string ClassName = "EVERYTHING_TASKBAR_NOTIFICATION";
+        [StructLayout(LayoutKind.Sequential)]
+        struct Packet {
+            internal IntPtr Id;
+            internal int Size;
+            internal IntPtr Data;
+        }
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        static extern IntPtr FindWindow(string name, string title);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+        static extern IntPtr SendMessageTimeout(IntPtr target, int msg, IntPtr sender,
+            ref Packet packet, uint flags, uint milliseconds, out IntPtr result);
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr handle, out int pid);
+        static IntPtr FindServer() {
+            foreach (string name in new[] {ClassName, ClassName+"_(1.5a)", ClassName+"_(1.5b)"}) {
+                IntPtr handle = FindWindow(name, null);
+                int pid;
+                if (handle == IntPtr.Zero || GetWindowThreadProcessId(handle, out pid) == 0) continue;
+                try {
+                    using (Process process = Process.GetProcessById(pid)) {
+                        if (process.ProcessName.StartsWith("Everything", StringComparison.OrdinalIgnoreCase))
+                            return handle;
+                    }
+                } catch (ArgumentException) {} catch (InvalidOperationException) {}
+                  catch (System.ComponentModel.Win32Exception) {}
+            }
+            return IntPtr.Zero;
+        }
+        public static bool Available { get { return FindServer() != IntPtr.Zero; } }
+
+        readonly Stopwatch elapsed = new Stopwatch();
+        SearchPage page;
+        int request, maxCount, first;
+        bool pending, disposed;
+        public EverythingIndex() {
+            CreateHandle(new CreateParams { Parent = new IntPtr(-3) }); // HWND_MESSAGE
+        }
+        void Fail() {
+            pending = false;
+            page = new SearchPage { Paths = new string[0], Folders = new bool[0],
+                Offset = first, Error = "Everything에서 검색 결과를 가져오지 못했습니다." };
+        }
+        public void Search(string query, int limit) { Search(query, limit, 0); }
+        public void Search(string query, int limit, int offset) {
+            pending = false;
+            page = null;
+            first = offset;
+            if (disposed || String.IsNullOrWhiteSpace(query)) return;
+            if (query.Length > 8192 || query.IndexOf('\0') >= 0 ||
+                limit < 1 || limit > 4096 || offset < 0) { Fail(); return; }
+            IntPtr server = FindServer();
+            if (server == IntPtr.Zero) { Fail(); return; }
+            maxCount = limit;
+            request = (Guid.NewGuid().GetHashCode() & 0x7fffffff) | 1;
+            // Seven fixed 32-bit fields even in a 64-bit process, followed by UTF-16LE.
+            Packet p = new Packet { Id = new IntPtr(Query2W), Size = 28 + (query.Length + 1) * 2 };
+            p.Data = Marshal.AllocHGlobal(p.Size);
+            try {
+                Marshal.Copy(new[] {unchecked((int)Handle.ToInt64()), request, 0, offset, limit,
+                    RequestFullPath, 1}, 0, p.Data, 7);
+                Marshal.Copy((query + "\0").ToCharArray(), 0, IntPtr.Add(p.Data, 28), query.Length + 1);
+                pending = true;
+                elapsed.Restart();
+                // Bound the request handoff. Results arrive asynchronously in WndProc.
+                IntPtr accepted;
+                if (SendMessageTimeout(server, CopyData, Handle, ref p, 0x22, 100, out accepted) == IntPtr.Zero ||
+                    accepted == IntPtr.Zero) { if (pending) Fail(); }
+            } finally { Marshal.FreeHGlobal(p.Data); }
+        }
+        public SearchPage Poll() {
+            if (pending && elapsed.ElapsedMilliseconds > 5000) Fail();
+            SearchPage result = page;
+            page = null;
+            return result;
+        }
+
+        // LIST2: five DWORDs, then (item flags, data offset) pairs. Validate every offset
+        // and length before decoding. All strings must be copied before WM_COPYDATA returns.
+        static SearchPage Decode(byte[] data, int limit, int offset) {
+            if (data.Length < 20 || data.Length > MaxBytes) throw new InvalidDataException();
+            int total = BitConverter.ToInt32(data, 0), count = BitConverter.ToInt32(data, 4);
+            if (total < 0 || count < 0 || count > limit || count > (data.Length - 20) / 8 ||
+                count > Math.Max(0, total - offset) || BitConverter.ToInt32(data, 8) != offset ||
+                BitConverter.ToInt32(data, 12) != RequestFullPath) throw new InvalidDataException();
+            List<string> paths = new List<string>(count);
+            List<bool> folders = new List<bool>(count);
+            int budget = data.Length;
+            for (int i = 0; i < count; i++) {
+                int flags = BitConverter.ToInt32(data, 20 + i * 8);
+                int start = BitConverter.ToInt32(data, 24 + i * 8);
+                if (start < 20 + count * 8 || start > data.Length - 6) throw new InvalidDataException();
+                int chars = BitConverter.ToInt32(data, start);
+                if (chars < 0 || chars > 32767 || chars > (data.Length - start - 6) / 2 ||
+                    BitConverter.ToUInt16(data, start + 4 + chars * 2) != 0 ||
+                    (budget -= chars * 2) < 0) throw new InvalidDataException();
+                string path = System.Text.Encoding.Unicode.GetString(data, start + 4, chars * 2);
+                bool folder = (flags & 7) != 0;
+                if (folder && path.Length == 2 && path[1] == ':') path += "\\";
+                if (path.Length < 3 || path[1] != ':' || path[2] != '\\' ||
+                    !(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z') ||
+                    path.IndexOf(':', 2) >= 0 || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
+                    path.IndexOf('/') >= 0 || path.Contains("\\..\\") || path.Contains("\\.\\")) continue;
+                paths.Add(path);
+                folders.Add(folder);
+            }
+            return new SearchPage { Paths = paths.ToArray(), Folders = folders.ToArray(),
+                Total = total, Offset = offset };
+        }
+        protected override void WndProc(ref Message m) {
+            if (m.Msg != CopyData) { base.WndProc(ref m); return; }
+            if (!pending || m.LParam == IntPtr.Zero) return;
+            Packet packet = (Packet)Marshal.PtrToStructure(m.LParam, typeof(Packet));
+            if (packet.Id != new IntPtr(request)) return; // reply to an older search
+            pending = false;
+            if (packet.Size < 20 || packet.Size > MaxBytes || packet.Data == IntPtr.Zero) { Fail(); return; }
+            byte[] data = new byte[packet.Size];
+            Marshal.Copy(packet.Data, data, 0, data.Length);
+            try { page = Decode(data, maxCount, first); m.Result = new IntPtr(1); }
+            catch (InvalidDataException) { Fail(); }
+        }
+        public void Dispose() {
+            if (disposed) return;
+            disposed = true;
+            pending = false;
+            page = null;
+            DestroyHandle();
+        }
+    }
+
     public class Meter : Control {
         int n;
         public int Maximum {get;set;}
@@ -1401,7 +1962,7 @@ $Form.Add_HandleCreated({
     $dark = 1
     [void][JournalUI.PaintKit]::DwmSetWindowAttribute($Form.Handle,20,[ref]$dark,4)
 })
-$Form.Text = "다운로드 정리 v$script:Version"
+$Form.Text = "파일바로  ·  빠른 파일 검색과 정리  v$script:Version"
 $Form.ClientSize = [Drawing.Size]::new(1120,736)
 $Form.MinimumSize = [Drawing.Size]::new(960,600)
 $Form.StartPosition = 'CenterScreen'
@@ -1434,12 +1995,16 @@ function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false
     $Parent.Controls.Add($button)
     return $button
 }
-$Title = New-Caption '다운로드 정리' 28 20 230 44 (New-JournalFont 32 Bold) $Form.ForeColor
-$Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 ($Title.Bottom + 4) 530 24 $Form.Font $soft
-$BtnUpdate = New-Action '업데이트 확인' 450 $Title.Top 166 $Title.Height
-$BtnProfile = New-Action '정리 설정' 626 $Title.Top 132 $Title.Height
-$BtnUndo = New-Action '마지막 이동 되돌리기' 770 $Title.Top 172 $Title.Height 'Top,Right' $true
-$BtnOpen = New-Action '폴더 열기' 956 $Title.Top 136 $Title.Height
+$Title = New-Caption '파일바로' 28 20 140 44 (New-JournalFont 32 Bold) $Form.ForeColor
+$Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 ($Title.Bottom + 4) 1058 24 $Form.Font $soft 'Top,Left,Right'
+$BtnOrganize = New-Action '파일 정리' 176 $Title.Top 110 $Title.Height 'Top,Left'
+$BtnOrganize.Primary = $true
+$BtnSearch = New-Action '빠른 검색' 290 $Title.Top 122 $Title.Height 'Top,Left'
+$BtnSearch.AccessibleDescription = 'Ctrl+F로 검색을 열 수 있습니다.'
+$BtnUpdate = New-Action '업데이트 확인' 916 $Title.Top 176 $Title.Height
+$BtnProfile = New-Action '정리 설정' 772 $Title.Top 136 $Title.Height
+$BtnUndo = New-Action '마지막 이동 되돌리기' 316 620 188 46 'Bottom,Left' $true
+$BtnOpen = New-Action '폴더 열기' 626 $Title.Top 136 $Title.Height
 $PathLabel = New-Caption $script:Downloads 32 104 758 48 (New-JournalFont 16 SemiBold) $accent 'Top,Left,Right'
 $PathLabel.BackColor = [JournalUI.PaintKit]::Panel
 $PathLabel.Padding = [Windows.Forms.Padding]::new(16,0,12,0)
@@ -1506,7 +2071,7 @@ $Form.Controls.Add($IncludeSkills)
 $BtnScan = New-Action '스캔 시작' 756 616 144 54 'Bottom,Right'
 $BtnRun = New-Action '선택 항목 이동' 908 616 184 54 'Bottom,Right'
 $BtnRun.Primary = $true
-$Status = New-Caption '스캔만으로 파일이 이동하지 않습니다. 근거가 부족한 파일은 기본 선택에서 제외합니다.' 30 682 1058 28 $Form.Font $soft 'Bottom,Left,Right'
+$Status = New-Caption 'Ctrl+F로 파일을 검색할 수 있습니다. 정리할 파일은 먼저 스캔한 뒤 이동할 항목만 선택하세요.' 30 682 1058 28 $Form.Font $soft 'Bottom,Left,Right'
 $Progress = [JournalUI.Meter]::new()
 $Progress.SetBounds(32,602,1056,3)
 $Progress.Anchor = 'Bottom,Left,Right'
@@ -1552,7 +2117,7 @@ $BtnNone.Add_Click({ Set-Checks $false })
 
 function Set-Busy($Busy) {
     $script:Busy = $Busy
-    foreach ($c in @($BtnFolder,$BtnDefaultFolder,$BtnUpdate,$BtnScan,$BtnAll,$BtnNone,$BtnUndo,$BtnProfile,$IncludeSkills,$List)) {
+    foreach ($c in @($BtnFolder,$BtnDefaultFolder,$BtnSearch,$BtnUpdate,$BtnScan,$BtnAll,$BtnNone,$BtnUndo,$BtnProfile,$IncludeSkills,$List)) {
         $c.Enabled = !$Busy
     }
     $BtnRun.Enabled = !$Busy -and $List.CheckedItems.Count -gt 0
@@ -1773,6 +2338,9 @@ $Form.Add_Shown({
         try { [void]$ready.Set() } finally { $ready.Dispose() }
         $Status.Text = "v$script:Version 업데이트를 완료했습니다. 저장된 설정과 규칙을 유지했습니다."
         $Form.Activate()
+        if ($PSScriptRoot -eq $script:SettingsDir) {
+            try { Rename-OrganizerShortcut $PSScriptRoot } catch { }
+        }
     } catch { $Form.Close() }
 })
 
@@ -2387,12 +2955,14 @@ $BtnProfile.Add_Click({
 
 function Set-TargetFolder($Path) {
     if ($script:Busy -or -not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
-    $full = (Get-Item -LiteralPath $Path).FullName
+    $full = (Get-Item -LiteralPath $Path -Force -ErrorAction Stop).FullName
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full -eq $root -or $full -eq $env:SystemRoot) {
-        [void][System.Windows.Forms.MessageBox]::Show('드라이브 전체나 Windows 폴더는 정리 대상으로 고를 수 없어요.', '다운로드 정리')
+        [void][System.Windows.Forms.MessageBox]::Show('드라이브 전체나 Windows 폴더는 정리 대상으로 고를 수 없어요.', '파일바로')
         return
     }
+    Stop-SearchIndex
+    if ($script:Find.Root -eq $script:Downloads) { $script:Find.Root=$full }
     $script:Downloads = $full.TrimEnd('\')
     $PathLabel.Text = $script:Downloads
     $IncludeSkills.Checked = $false
@@ -2572,7 +3142,7 @@ $BtnOpen.Add_Click({
 $BtnRun.Add_Click({
     $targets = @($List.CheckedItems | ForEach-Object { $_.Tag })
     if ($targets.Count -eq 0) {
-        [void][System.Windows.Forms.MessageBox]::Show('이동할 파일이 없어요.', '다운로드 정리')
+        [void][System.Windows.Forms.MessageBox]::Show('이동할 파일이 없어요.', '파일바로')
         return
     }
     $reviewCount = @($targets | Where-Object { $_.Unknown }).Count
@@ -2587,10 +3157,11 @@ $BtnRun.Add_Click({
     try { Move-Plan $targets } finally { Set-Busy $false }
     Invoke-Scan
     $Status.Text = $script:MoveStatus
-    [void][System.Windows.Forms.MessageBox]::Show($script:MoveStatus, '다운로드 정리')
+    [void][System.Windows.Forms.MessageBox]::Show($script:MoveStatus, '파일바로')
 })
 
 function Move-Plan($targets) {
+    Stop-SearchIndex
     $moved = 0; $skipped = 0; $i = 0
     $Progress.Maximum = $targets.Count
     $journal = $null
@@ -2676,7 +3247,7 @@ $BtnUndo.Add_Click({
         $rows = @(Import-Csv -LiteralPath $latest.FullName -Encoding UTF8 -ErrorAction Stop)
         if (!$rows.Count) { throw '빈 내역' }
     } catch {
-        [void][System.Windows.Forms.MessageBox]::Show('읽을 수 있는 정리 내역이 없습니다.', '다운로드 정리')
+        [void][System.Windows.Forms.MessageBox]::Show('읽을 수 있는 정리 내역이 없습니다.', '파일바로')
         return
     }
     $msg = "마지막 정리($($latest.Name))의 항목 $($rows.Count)개를 원래 자리로 되돌릴까요?"
@@ -2689,6 +3260,7 @@ $BtnUndo.Add_Click({
 })
 
 function Restore-Plan($rows) {
+    Stop-SearchIndex
     $back = 0; $skip = 0
     foreach ($row in $rows) {
         try {
@@ -2714,6 +3286,425 @@ function Restore-Plan($rows) {
     }
     return "되돌리기 완료 · $($back)개 복귀, $($skip)개 건너뜀"
 }
+
+# Search has its own read-only result list. Switching views must not mutate the move plan.
+$organizerWidgets = @($Form.Controls | Where-Object { $_ -notin @($Title,$Subtitle,$BtnSearch,$BtnOrganize,$BtnUpdate) })
+$BtnFindFolder = New-Action '검색 폴더 선택' 626 $Title.Top 136 $Title.Height
+$BtnFindRefresh = New-Action '새로고침' 772 $Title.Top 136 $Title.Height
+$BtnFindFolder.Visible = $BtnFindRefresh.Visible = $false
+$FindPanel = [Windows.Forms.Panel]::new()
+$FindPanel.SetBounds(0,96,$Form.ClientSize.Width,($Form.ClientSize.Height-96))
+$FindPanel.Anchor = 'Top,Bottom,Left,Right'
+$FindPanel.Visible = $false
+$Form.Controls.Add($FindPanel)
+$FindBox = [JournalUI.SearchField]::new()
+$FindBox.SetBounds(32,6,766,54)
+$FindBox.Anchor = 'Top,Left,Right'
+$FindBox.Font = New-JournalFont 18
+$FindPanel.Controls.Add($FindBox)
+$FindInput = $FindBox.Input
+$FindPC = New-Action '내 PC' 810 9 124 48 -Parent $FindPanel
+$FindHere = New-Action '정리 폴더' 938 9 154 48 -Parent $FindPanel
+$FindPC.Primary = $true
+$findKinds = @('전체','파일','폴더','이미지','문서','영상','오디오')
+$findFilters = @('','file:','folder:',
+    'ext:jpg;jpeg;png;webp;gif;bmp;avif;heic;svg;tiff;tif;psd;dng;raw',
+    'ext:pdf;doc;docx;hwp;hwpx;ppt;pptx;xls;xlsx;csv;txt;md;odt',
+    'ext:mp4;mov;webm;mkv;avi;wmv;m4v;mpg;mpeg;flv;ts',
+    'ext:mp3;wav;flac;m4a;ogg;opus;aac;wma;aiff')
+$findChips = @(for ($i=0;$i -lt $findKinds.Count;$i++) {
+    $chip = New-Action $findKinds[$i] (28+85*$i) 72 84 40 'Top,Left' $true -Parent $FindPanel
+    $chip.Tag = $i
+    $chip.Primary = $i -eq 0
+    $chip.Add_Click({
+        foreach ($b in $findChips) { $b.Primary = $b -eq $this }
+        $script:Find.Kind = $this.Tag
+        Queue-Search
+    })
+    $chip
+})
+$FindPath = [JournalUI.Option]::new()
+$FindPath.SetBounds(624,74,104,36)
+$FindPath.Text = '경로 포함'
+$FindPanel.Controls.Add($FindPath)
+$FindConnect = New-Action 'Everything 실행' 912 72 180 40 -Parent $FindPanel
+$FindConnect.Visible = $false
+$FindRows = [JournalUI.SearchRows]::new()
+$FindRows.AccessibleName = '검색 결과'
+$FindRows.SetBounds(32,162,1056,($FindPanel.Height-292))
+$FindRows.Anchor = 'Top,Bottom,Left,Right'
+$FindPanel.Controls.Add($FindRows)
+$findHeadings = foreach ($name in '이름','위치','종류') {
+    $label = New-Caption $name 32 126 100 36 $buttonFont $soft -Parent $FindPanel
+    $label.BackColor = [JournalUI.PaintKit]::Bar
+    $label.Padding = [Windows.Forms.Padding]::new(12,0,8,0)
+    $label
+}
+function Resize-SearchResults {
+    $labelX=$FindRows.Left
+    $nameWidth=[math]::Max(235,[int]($FindRows.Width*0.39))
+    $widths = @($nameWidth,($FindRows.Width-$nameWidth-146),146)
+    for ($n=0; $n -lt 3; $n++) {
+        $findHeadings[$n].SetBounds($labelX,126,$widths[$n],36)
+        $FindRows.Columns[$n].Width = $widths[$n] - [int]($n -eq 2)*[Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+        $labelX += $widths[$n]
+    }
+}
+$FindRows.Add_Resize({ Resize-SearchResults })
+Resize-SearchResults
+$FindEmpty = New-Caption '' 32 162 1056 ($FindRows.Height) $Form.Font $soft 'Top,Bottom,Left,Right' -Parent $FindPanel
+$FindEmpty.BackColor = $FindRows.BackColor
+$FindEmpty.TextAlign = 'MiddleCenter'
+$FindEmpty.BringToFront()
+$FindStatus = New-Caption '' 30 ($FindPanel.Height-124) 1058 34 $Form.Font $soft 'Bottom,Left,Right' -Parent $FindPanel
+$FindPrev = New-Action '이전' 26 ($FindPanel.Height-76) 80 46 'Bottom,Left' -Parent $FindPanel
+$FindCount = New-Caption '' 110 ($FindPanel.Height-76) 222 46 $buttonFont $accent 'Bottom,Left' -Parent $FindPanel
+$FindCount.TextAlign = 'MiddleCenter'
+$FindNext = New-Action '다음' 336 ($FindPanel.Height-76) 80 46 'Bottom,Left' -Parent $FindPanel
+$FindCopy = New-Action '경로 복사' 618 ($FindPanel.Height-78) 126 50 'Bottom,Right' $true -Parent $FindPanel
+$FindHandoff = New-Action '정리 폴더로 지정' 750 ($FindPanel.Height-78) 176 50 'Bottom,Right' -Parent $FindPanel
+$FindReveal = New-Action '위치 열기' 932 ($FindPanel.Height-78) 160 50 'Bottom,Right' -Parent $FindPanel
+$FindReveal.Primary = $true
+$script:Find = @{
+    Active=$false; Root=$null; Kind=0; Offset=0; Limit=200; Total=0; Engine=$null; Remote=$false
+    Query=''; Waiting=$false; Dirty=$false; Starting=$null; Hint=''; LastCount=-1; Fallback=$false
+}
+$FindTimer = [Windows.Forms.Timer]::new()
+$FindTimer.Interval = 85
+$FindDelay = [Windows.Forms.Timer]::new()
+$FindDelay.Interval = 140
+
+function Get-EverythingPath {
+    foreach ($base in $env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)}) {
+        if (!$base) { continue }
+        $candidate = [IO.Path]::Combine($base,'Everything','Everything.exe')
+        if ([IO.File]::Exists($candidate)) { return $candidate }
+    }
+}
+function Stop-SearchIndex {
+    $FindTimer.Stop()
+    $FindDelay.Stop()
+    if ($script:Find.Engine) { $script:Find.Engine.Dispose(); $script:Find.Engine=$null }
+    $script:Find.Remote=$script:Find.Waiting=$script:Find.Dirty=$false
+    $script:Find.Starting=$null
+    $script:Find.LastCount=-1
+}
+function Update-FindSelection {
+    $chosen = $FindRows.SelectedItems.Count -eq 1
+    $FindCopy.Enabled = $FindHandoff.Enabled = $FindReveal.Enabled = $chosen
+    if ($chosen) { $FindStatus.Text=$FindRows.SelectedItems[0].ToolTipText }
+    else { $FindStatus.Text=$script:Find.Hint }
+}
+function Show-SearchHint($Text) {
+    $script:Find.Hint=$Text
+    Update-FindSelection
+}
+function Clear-SearchResults($Message) {
+    $script:Find.Total=0
+    $FindRows.Display($null)
+    $FindCount.Text='0개'
+    $FindNext.Enabled=$FindPrev.Enabled=$false
+    $FindEmpty.Text=$Message
+    $FindRows.Visible=$false
+    $FindEmpty.Visible=$true
+    Update-FindSelection
+}
+function Show-SearchSource {
+    $s=$script:Find
+    if (!$s.Active) { return }
+    $scope = if ($s.Root) { $s.Root } else { '내 PC' }
+    if ($s.Starting) { $Subtitle.Text='Everything을 시작하고 있습니다.'; return }
+    $canConnect = !$s.Root -and !$s.Engine -and [JournalUI.EverythingIndex]::Available
+    $FindConnect.Visible = !$s.Root -and !$s.Remote -and !$canConnect -and !!$s.Exe
+    if ($s.Remote -or $canConnect) { $Subtitle.Text = 'Everything    ·    내 PC    ·    파일 및 폴더 이름 검색'; return }
+    if (!$s.Engine) {
+        $Subtitle.Text = if (!$s.Root -and $s.Exe) {
+            '내 PC    ·    Everything을 실행하면 기존 색인을 사용합니다. 바로 입력하면 자체 검색을 시작합니다.'
+        } else { "파일바로    ·    $scope    ·    검색어를 입력하면 색인을 시작합니다." }
+        return
+    }
+    $engine=$s.Engine
+    $phase = if ($engine.IsIndexing) { '색인 중' } else { '색인 완료' }
+    $detail = if ($engine.Skipped) { '    ·    제외 {0:N0}개' -f $engine.Skipped } else { '' }
+    $source = if ($s.Fallback) { 'Everything 연결 실패    ·    자체 검색' } else { '자체 검색' }
+    $Subtitle.Text = "$source    ·    $phase " + ('{0:N0}개' -f $engine.Indexed) + "$detail    ·    $scope"
+    if ($engine.Warning) { $Subtitle.Text=$engine.Warning }
+}
+function Queue-Search {
+    if (!$script:Find.Active) { return }
+    $FindDelay.Stop()
+    $script:Find.Offset=0
+    $script:Find.Dirty=$true
+    $script:Find.Waiting=$false
+    $FindDelay.Start()
+    if ($FindRows.Items.Count) { Clear-SearchResults '검색 중입니다.' }
+}
+function Start-NameSearch {
+    $s=$script:Find
+    $FindDelay.Stop()
+    if (!$s.Active -or $s.Starting) { return }
+    $s.Dirty=$false
+    $term=$FindInput.Text.Trim()
+    if (!$term -and !$s.Kind) {
+        $s.Query=''
+        if ($s.Engine) { $s.Engine.Search('',0) }
+        $s.Waiting=$false
+        Clear-SearchResults ('검색할 파일이나 폴더 이름을 입력하세요.'+[Environment]::NewLine+[Environment]::NewLine+'예시     기획서     ·     납품  영상     ·     *.pdf     ·     ext:png;jpg')
+        Show-SearchHint 'Ctrl+F로 검색창에 이동합니다. Esc로 검색어를 지우거나 파일 정리로 돌아갑니다.'
+        Show-SearchSource
+        return
+    }
+    $prefix = if ($FindPath.Checked) { 'path: ' } else { '' }
+    $s.Query = $prefix + $findFilters[$s.Kind] + ' ' + $term
+    $filter=[JournalUI.SearchFilter]::new($s.Query)
+    if ($filter.Empty) {
+        $s.Query=''
+        if ($s.Engine) { $s.Engine.Search('',0) }
+        $s.Waiting=$false
+        Clear-SearchResults '파일명 또는 확장자를 입력하세요.'
+        return
+    }
+    if (!$s.Engine) {
+        if (!$s.Root -and !$s.Fallback -and [JournalUI.EverythingIndex]::Available) {
+            try { $s.Engine=[JournalUI.EverythingIndex]::new(); $s.Remote=$true }
+            catch { $s.Fallback=$true }
+        }
+        if (!$s.Engine) {
+            $roots = if ($s.Root) { $s.Root } else {
+                foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+                    if ($drive.DriveType -eq 'Fixed') { $drive.RootDirectory.FullName }
+                }
+            }
+            $s.Engine=[JournalUI.LocalIndex]::new()
+            $s.Engine.Start([string[]]@($roots))
+        }
+    }
+    $q=if ($s.Remote) { $filter.ForEverything() } else { $s.Query }
+    Clear-SearchResults '검색 중입니다.'
+    Show-SearchHint '더블클릭 또는 Enter로 위치를 열고 Ctrl+C로 경로를 복사할 수 있습니다.'
+    $s.Waiting=$true
+    $s.Engine.Search($q,$s.Limit,$s.Offset)
+    Show-SearchSource
+    $FindTimer.Start()
+}
+function Reset-SearchScope($Root) {
+    Stop-SearchIndex
+    $script:Find.Root=$Root
+    $script:Find.Exe=Get-EverythingPath
+    $script:Find.Fallback=$false
+    $FindConnect.Enabled=$true
+    $FindPC.Primary=!$Root
+    $FindHere.Primary=!!$Root
+    $FindHere.Text=if ($Root -and $Root -ne $script:Downloads) { '선택 폴더' } else { '정리 폴더' }
+    Show-SearchSource
+    Queue-Search
+    [void]$FindInput.Focus()
+}
+function Read-SearchPage {
+    $s=$script:Find
+    if (!$s.Active) { return }
+    if ($s.Starting) {
+        if ([JournalUI.EverythingIndex]::Available -or $s.Starting.Elapsed.TotalSeconds -gt 10) {
+            $FindConnect.Enabled=$true
+            Reset-SearchScope $null
+            if (![JournalUI.EverythingIndex]::Available) { Show-SearchHint 'Everything에 연결하지 못해 자체 검색을 사용합니다.' }
+        }
+        return
+    }
+    if (!$s.Engine -or $s.Dirty) { return }
+    if (!$s.Remote -and ($s.LastCount -ne $s.Engine.Indexed -or !$s.Engine.IsIndexing)) {
+        $s.LastCount=$s.Engine.Indexed
+        Show-SearchSource
+    }
+    $page=$s.Engine.Poll()
+    if ($page -and $s.Query -and $page.Offset -eq $s.Offset) {
+        $s.Waiting=$page.Partial
+        if ($page.Error) {
+            if ($s.Remote) {
+                Stop-SearchIndex
+                $s.Fallback=$true
+                $s.Offset=0
+                Start-NameSearch
+            } else { Clear-SearchResults $page.Error; $FindTimer.Stop() }
+            return
+        }
+        $s.Total=$page.Total
+        $FindRows.Display($page)
+        $FindRows.Visible = $page.Paths.Length -gt 0
+        $FindEmpty.Visible = !$page.Paths.Length
+        $FindPrev.Enabled = $s.Offset -gt 0
+        $FindNext.Enabled = ($s.Offset+$s.Limit) -lt $page.Total
+        $FindCount.Text = if ($page.Total -gt 0) {
+            '{0:N0}–{1:N0}  /  {2:N0}개' -f ($s.Offset+1),($s.Offset+$page.Paths.Length),$page.Total
+        } else { '0개' }
+        Update-FindSelection
+    }
+    $building=!$s.Remote -and $s.Engine.IsIndexing
+    if (!$FindRows.Items.Count -and $s.Query) {
+        $FindEmpty.Text=if ($building -or $s.Waiting) { '검색 중입니다.' } else { '일치하는 항목이 없습니다. 검색어 또는 검색 범위를 바꿔 보세요.' }
+    }
+    if (!$building -and !$s.Waiting) { $FindTimer.Stop() }
+}
+
+
+function Set-SearchView([bool]$Show) {
+    if ($script:Busy) { return }
+    if ($Show -eq $script:Find.Active) {
+        if ($Show) { [void]$FindInput.Focus(); $FindInput.SelectAll() }
+        return
+    }
+    $script:Find.Active=$Show
+    $BtnOrganize.Primary=!$Show
+    $BtnSearch.Primary=$Show
+    $Form.SuspendLayout()
+    try {
+        foreach ($widget in $organizerWidgets) { $widget.Visible=!$Show }
+        $FindPanel.Visible=$BtnFindRefresh.Visible=$BtnFindFolder.Visible=$Show
+        $Form.AllowDrop=!$Show
+        if ($Show) {
+            $FindPanel.BringToFront()
+            $FindConnect.Enabled=$true
+            if (!$script:Find.Engine -or (!$script:Find.Root -and [JournalUI.EverythingIndex]::Available)) {
+                Reset-SearchScope $script:Find.Root
+            }
+            Start-NameSearch
+        } else {
+            # Keep only a completed local index. Never keep a disk crawl running in the other tab.
+            if ($script:Find.Engine -and !$script:Find.Remote -and !$script:Find.Engine.IsIndexing) {
+                $FindTimer.Stop()
+                $FindDelay.Stop()
+                $script:Find.Engine.Search('',0)
+                $script:Find.Waiting=$script:Find.Dirty=$false
+            } else { Stop-SearchIndex }
+            Clear-SearchResults ''
+            Show-ProfileSummary
+            Update-Actions
+        }
+    } finally { $Form.ResumeLayout($true) }
+    if ($Show) { Resize-SearchResults; [void]$FindInput.Focus(); $FindInput.SelectAll() }
+}
+function Get-SearchSelection {
+    if ($FindRows.SelectedItems.Count -ne 1) { return }
+    $row=$FindRows.SelectedItems[0]
+    $full=$row.ToolTipText
+    $folder=[bool]$row.Tag
+    if (($folder -and ![IO.Directory]::Exists($full)) -or (!$folder -and ![IO.File]::Exists($full))) {
+        $FindStatus.Text='항목이 이동되었거나 열 수 없습니다. 새로고침 후 다시 선택하세요.'
+        return
+    }
+    $parent=if ($folder) { $full } else { [IO.Path]::GetDirectoryName($full) }
+    return [pscustomobject]@{ Path=$full; Folder=$folder; Parent=$parent }
+}
+function Open-SearchLocation {
+    try {
+        $item=Get-SearchSelection
+        if (!$item) { return }
+        $arg = if ($item.Folder) { '"'+$item.Path+'"' } else { '/select,"'+$item.Path+'"' }
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList $arg -ErrorAction Stop
+    } catch { $FindStatus.Text='탐색기에서 이 위치를 열 수 없습니다.' }
+}
+function Copy-SearchLocation {
+    if ($FindRows.SelectedItems.Count -ne 1) { return }
+    try {
+        $text=$FindRows.SelectedItems[0].ToolTipText
+        [Windows.Forms.Clipboard]::SetText($text)
+        $FindStatus.Text="경로를 복사했습니다.    $text"
+    } catch { $FindStatus.Text='클립보드를 사용할 수 없습니다. 다시 시도하세요.' }
+}
+$FindHandoff.Add_Click({
+    try {
+        $item=Get-SearchSelection
+        if (!$item) { return }
+        $dir=$item.Parent
+        if ($dir -eq [IO.Path]::GetPathRoot($dir) -or $dir -eq $env:SystemRoot) {
+            $FindStatus.Text='드라이브 전체나 Windows 폴더는 정리 대상으로 지정할 수 없습니다.'
+            return
+        }
+        if ($dir -ne $script:Downloads -and $List.Items.Count) {
+            $message='정리할 폴더를 변경하면 현재 미리보기가 초기화됩니다. 계속할까요?'
+            if ([Windows.Forms.MessageBox]::Show($Form,$message,'정리 폴더 변경','YesNo','Question','Button2') -ne 'Yes') { return }
+        }
+        Set-SearchView $false
+        if ($dir -ne $script:Downloads) { Set-TargetFolder $dir }
+    } catch { [void][Windows.Forms.MessageBox]::Show($Form,'선택한 위치를 사용할 수 없습니다.','파일바로') }
+})
+$FindConnect.Add_Click({
+    try {
+        $exe=Get-EverythingPath
+        if (!$exe) { throw 'Everything이 설치되어 있지 않습니다.' }
+        $signature=Get-AuthenticodeSignature -LiteralPath $exe -ErrorAction Stop
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '^CN=voidtools(?: PTY LTD)?,') {
+            throw 'Everything 파일의 서명을 확인할 수 없습니다.'
+        }
+        Start-Process -FilePath $exe -ArgumentList '-startup' -WindowStyle Hidden -ErrorAction Stop
+        Stop-SearchIndex
+        $script:Find.Starting=[Diagnostics.Stopwatch]::StartNew()
+        $FindConnect.Enabled=$false
+        Clear-SearchResults 'Everything을 기다리고 있습니다.'
+        Show-SearchSource
+        $FindTimer.Start()
+    } catch { $FindStatus.Text=$_.Exception.Message }
+})
+$BtnFindFolder.Add_Click({
+    $picker=[Windows.Forms.FolderBrowserDialog]::new()
+    try {
+        $picker.Description='하위 폴더까지 검색할 위치를 고르세요. 정리할 폴더는 바뀌지 않습니다.'
+        $picker.ShowNewFolderButton=$false
+        $picker.SelectedPath=if ($script:Find.Root) { $script:Find.Root } else { $script:Downloads }
+        if ($picker.ShowDialog($Form) -eq 'OK') { Reset-SearchScope $picker.SelectedPath }
+    } finally { $picker.Dispose() }
+})
+$BtnSearch.Add_Click({ Set-SearchView $true })
+$BtnOrganize.Add_Click({ Set-SearchView $false })
+$BtnFindRefresh.Add_Click({ Reset-SearchScope $script:Find.Root })
+$FindInput.Add_TextChanged({ Queue-Search })
+$FindPath.Add_CheckedChanged({ Queue-Search })
+$FindPC.Add_Click({ if ($script:Find.Root) { Reset-SearchScope $null } else { [void]$FindInput.Focus() } })
+$FindHere.Add_Click({ if (!$script:Find.Root) { Reset-SearchScope $script:Downloads } else { [void]$FindInput.Focus() } })
+$FindDelay.Add_Tick({
+    try { Start-NameSearch }
+    catch { Stop-SearchIndex; Clear-SearchResults '검색을 시작할 수 없습니다. 범위를 바꿔 다시 시도하세요.' }
+})
+$FindTimer.Add_Tick({
+    try { Read-SearchPage }
+    catch { Stop-SearchIndex; Clear-SearchResults '검색이 중단되었습니다. 새로고침을 눌러 다시 시도하세요.' }
+})
+$FindRows.Add_SelectedIndexChanged({ Update-FindSelection })
+$FindRows.Add_ItemActivate({ Open-SearchLocation })
+$FindReveal.Add_Click({ Open-SearchLocation })
+$FindCopy.Add_Click({ Copy-SearchLocation })
+$FindPrev.Add_Click({ $script:Find.Offset=[Math]::Max(0,$script:Find.Offset-$script:Find.Limit); Start-NameSearch })
+$FindNext.Add_Click({ $script:Find.Offset+=$script:Find.Limit; Start-NameSearch })
+$FindInput.Add_KeyDown({
+    if ($_.KeyCode -in 'Enter','Down') {
+        $_.SuppressKeyPress=$true
+        if ($script:Find.Dirty) { Start-NameSearch }
+        elseif ($FindRows.Items.Count) {
+            [void]$FindRows.Focus()
+            $FindRows.Items[0].Selected=$true
+            $FindRows.Items[0].Focused=$true
+        }
+    }
+})
+$Form.KeyPreview=$true
+$Form.Add_KeyDown({
+    if ($_.Control -and $_.KeyCode -eq 'F') {
+        $_.SuppressKeyPress=$true
+        Set-SearchView $true
+    } elseif ($script:Find.Active) {
+        if ($_.KeyCode -eq 'Escape') {
+            $_.SuppressKeyPress=$true
+            if ($FindInput.Text) { $FindInput.Clear(); [void]$FindInput.Focus() }
+            else { Set-SearchView $false }
+        } elseif ($_.Control -and $_.KeyCode -eq 'C' -and $FindRows.Focused) {
+            $_.SuppressKeyPress=$true; Copy-SearchLocation
+        } elseif ($_.KeyCode -eq 'F5') {
+            $_.SuppressKeyPress=$true; Reset-SearchScope $script:Find.Root
+        }
+    }
+})
+$Form.Add_Disposed({ Stop-SearchIndex; $FindTimer.Dispose(); $FindDelay.Dispose() })
+
 
 $BtnRun.Enabled = $false
 if ($NoShow) { $script:Profile = New-DefaultProfile; Show-ProfileSummary }

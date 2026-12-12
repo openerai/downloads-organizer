@@ -2,8 +2,29 @@
 Add-Type -AssemblyName System.Windows.Forms
 $ErrorActionPreference = 'Stop'
 trap {
-    [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '다운로드 정리 설치 실패', 'OK', 'Warning')
+    [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '파일바로 설치 실패', 'OK', 'Warning')
     exit 1
+}
+
+function Test-OrganizerShortcut([string]$Path,[string]$InstallDir) {
+    if (![IO.File]::Exists($Path) -or ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Path)
+        $target = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $launcher = Join-Path $InstallDir 'Launcher.ps1'
+        $argsTail = '-ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $launcher + '"'
+        return $link.TargetPath -eq $target -and $link.WorkingDirectory -eq $InstallDir -and
+            $link.Arguments -in @("-NoProfile -STA $argsTail","-NoProfile $argsTail")
+    } catch { return $false }
+}
+
+function Rename-OrganizerShortcut([string]$InstallDir,[string]$Desktop = [Environment]::GetFolderPath('Desktop')) {
+    if (!$Desktop -or !$InstallDir) { return }
+    $oldPath = Join-Path $Desktop '다운로드 정리.lnk'
+    $newPath = Join-Path $Desktop '파일바로.lnk'
+    if (!(Test-Path -LiteralPath $newPath) -and (Test-OrganizerShortcut $oldPath $InstallDir)) {
+        Rename-Item -LiteralPath $oldPath -NewName '파일바로.lnk' -ErrorAction Stop
+    }
 }
 
 function Get-EmbeddedVersion([string]$Path) {
@@ -55,19 +76,29 @@ foreach ($name in $files) {
 }
 
 $Desktop = [Environment]::GetFolderPath('Desktop')
-$ShortcutPath = Join-Path $Desktop '다운로드 정리.lnk'
+if (!$Desktop) { throw '바탕화면 경로를 확인할 수 없습니다.' }
+Rename-OrganizerShortcut $InstallDir $Desktop
+$ShortcutName = '파일바로'
+$ShortcutPath = Join-Path $Desktop "$ShortcutName.lnk"
+# 같은 이름으로 다른 프로그램을 실행하는 바로가기는 덮어쓰지 않습니다.
+$number = 1
+while ((Test-Path -LiteralPath $ShortcutPath) -and !(Test-OrganizerShortcut $ShortcutPath $InstallDir)) {
+    $number++
+    $ShortcutName = "파일바로 ($number)"
+    $ShortcutPath = Join-Path $Desktop "$ShortcutName.lnk"
+}
 $Shell = New-Object -ComObject WScript.Shell
 $Shortcut = $Shell.CreateShortcut($ShortcutPath)
 $Shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $Shortcut.Arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\Launcher.ps1`""
 $Shortcut.WorkingDirectory = $InstallDir
 $Shortcut.IconLocation = $iconPath
-$Shortcut.Description = '폴더를 용도별·모델별로 정리하고 앱에서 업데이트 확인'
+$Shortcut.Description = '파일바로 · 빠른 파일 검색과 정리'
 $Shortcut.Save()
 
 $answer = [System.Windows.Forms.MessageBox]::Show(
-    "바탕화면에 '다운로드 정리' 아이콘을 만들었어요.`r`n지금 바로 실행할까요?",
-    '다운로드 정리 설치 완료', 'YesNo', 'Information')
+    "바탕화면에 '$ShortcutName' 바로가기를 만들었습니다.`r`n지금 바로 실행할까요?",
+    '파일바로 설치 완료', 'YesNo', 'Information')
 if ($answer -eq 'Yes') {
     Start-Process -FilePath $Shortcut.TargetPath -ArgumentList $Shortcut.Arguments -WorkingDirectory $InstallDir -WindowStyle Hidden
 }
