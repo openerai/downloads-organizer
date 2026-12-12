@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$SkipJunctionTest)
+$ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\DownloadsOrganizer.ps1" -NoShow
 $script:ExifTool = $null
 function Assert-Equal($actual, $expected) {
@@ -34,25 +35,183 @@ try {
     Assert-Equal (Get-ModelName ([IO.FileInfo]'studio_audio.wav') $AudioModels) ''
     Assert-Equal (Get-ModelName ([IO.FileInfo]'Udio_song.wav') $AudioModels) 'Udio'
     Invoke-Scan
-    Assert-Equal $List.CheckedItems.Count 2
+    Assert-Equal $List.CheckedItems.Count 1
     Assert-Equal $script:Reviews.Count 3
-    $IncludeUnknown.Checked = $true
-    Assert-Equal $List.CheckedItems.Count 5
-    $IncludeUnknown.Checked = $false
-    Assert-Equal $List.CheckedItems.Count 2
+    Assert-Equal $List.Items.Count 4
+    Set-Checks $true
+    Assert-Equal $List.CheckedItems.Count 1
+    $null = Write-TestPng $name IDAT 'new'
     Invoke-Scan
     Assert-Equal $List.CheckedItems.Count 2
     $targets = @($List.CheckedItems | ForEach-Object { $_.Tag })
     Move-Plan $targets
     Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\Midjourney\$([IO.Path]::GetFileNameWithoutExtension($name)) (1).png") $true
-    Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\Udio") $false
+    Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\Udio\$name") $true
     $rows = @(Get-ChildItem "$root\01_이미지\00_정리로그" -Filter *.csv | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
     Assert-Equal $rows.Count 2
     $null = Restore-Plan $rows
-    Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\Udio\$name") $true
+    Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\$name") $true
     Assert-Equal (Test-Path -LiteralPath "$root\01_이미지\d.png") $true
-    $IncludeOrganized.Checked = $false
+
+    function New-Sample($rel,$text='sample') {
+        $file = Join-Path $script:Downloads $rel
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+        [IO.File]::WriteAllText($file,$text)
+        return [IO.FileInfo]::new($file)
+    }
+    function New-Box($type,[byte[]]$payload) {
+        $size = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]($payload.Length+8)))
+        return ,([byte[]]($size + [Text.Encoding]::GetEncoding(28591).GetBytes($type) + $payload))
+    }
+    function Get-Entry($name) {
+        return ($List.Items | Where-Object { $_.Text -eq $name } | Select-Object -First 1).Tag
+    }
+    $script:Downloads = Join-Path $root 'media'
+    $f = New-Sample 'random.mp4'
+    $mdat = New-Box 'mdat' ([Text.Encoding]::ASCII.GetBytes('Software yue#8- xai Grok Kling Udio'))
+    [IO.File]::WriteAllBytes($f.FullName,$mdat)
+    Assert-Equal (Get-Destination $f).Dest '02_영상\99_모델미상'
+    foreach ($model in 'YuE','Kling') {
+        $tag = New-Box 'data' ([byte[]](0,0,0,1,0,0,0,0)+[Text.Encoding]::UTF8.GetBytes($model))
+        $info = New-Box 'meta' ([byte[]](0,0,0,0)+(New-Box 'ilst' (New-Box '©too' $tag)))
+        [IO.File]::WriteAllBytes($f.FullName,($mdat+(New-Box 'moov' (New-Box 'udta' $info))))
+        $expected = if ($model -eq 'Kling') { '02_영상\Kling' } else { '02_영상\99_모델미상' }
+        Assert-Equal (Get-Destination $f).Dest $expected
+    }
+    Assert-Equal (Get-Destination (New-Sample 'ChatGPT Image.png')).Dest '01_이미지\GPT image'
+    Assert-Equal (Get-Destination (New-Sample 'vivix-video-123.mp4')).Dest '02_영상\Vivix'
+    Assert-Equal (Get-Destination (New-Sample 'YuE2_01.mp3')).Dest '03_오디오\YuE-SongGen'
+    Assert-Equal (Get-Destination (New-Sample 'YuE2_01.mp4')).Dest '02_영상\99_모델미상'
+    Assert-Equal (Get-Destination (New-Sample 'raw.webm' 'Grok YuE Xai')).Dest '02_영상\99_모델미상'
+
+    Assert-Equal (Get-Destination (New-Sample 'graph.json' '{"last_node_id":1,"nodes":[{}],"links":[]}')).Dest '05_AI모델-워크플로\ComfyUI workflow'
+    Assert-Equal (Get-Destination (New-Sample 'floral.pdf')).Dest '04_문서'
+    Assert-Equal (Get-Destination (New-Sample 'notes.html')).Dest '11_웹페이지'
+
+    $download = New-Sample 'clip.mp4'
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') {
+        Set-Content -LiteralPath $download.FullName -Stream Zone.Identifier -Value '[ZoneTransfer]', 'HostUrl=https://platform.vivix.ai/example' -Encoding ASCII
+        Assert-Equal (Get-Destination $download).Dest '02_영상\Vivix'
+        Set-Content -LiteralPath $download.FullName -Stream Zone.Identifier -Value '[ZoneTransfer]', 'HostUrl=https://example.org/?src=platform.vivix.ai' -Encoding ASCII
+        Assert-Equal (Get-Destination $download).Dest '02_영상\99_모델미상'
+    }
+
+    # Safety takes precedence over profile rules. No subfolder contents in a plan.
+    $inbox = Join-Path $root 'inbox'
+    $script:Downloads = $inbox
+    $folders = @('260101 촬영','기획 2026-01-02','Promo-20260104T123456Z','2026. 2. 5. 편집',
+        'work','project','library','custom','skill [beta]','tool','site_files')
+    foreach ($dir in $folders) { $null = New-Sample "$dir\asset.pdf" }
+    foreach ($path in @('work\package.json','project\.git\config','library\metadata.json','library\.refs\voice.wav',
+        'custom\.organizer-ignore','tool\DownloadsOrganizer.ps1','site.html','skill [beta]\SKILL.md','skill [beta]\agents\openai.yaml',
+        'skill [beta]\examples.md','260101 촬영\SKILL.md','ordinary\src\code.js','archive\picture.png')) {
+        $null = New-Sample $path
+    }
+    Invoke-Scan
+    Assert-Equal $List.Items.Count 0
+    $IncludeSkills.Checked = $true
+    Invoke-Scan
+    Assert-Equal $List.Items.Count 1
+    Set-Checks $true
+    Assert-Equal $List.CheckedItems.Count 0
+    $entry = Get-Entry 'skill [beta]'
+    Assert-Equal $entry.IsFolder $true
+    Assert-Equal $entry.Dest '06_스킬-지침'
+    Move-Plan @($entry)
+    Assert-Equal ([IO.File]::Exists("$inbox\06_스킬-지침\skill [beta]\agents\openai.yaml")) $true
+    $rows = @(Get-ChildItem -LiteralPath "$inbox\00_정리로그" -Filter *.csv | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
+    Assert-Equal $rows[0].유형 '폴더'
+    $null = Restore-Plan $rows
+    Assert-Equal ([IO.File]::Exists("$inbox\skill [beta]\examples.md")) $true
+    $null = New-Sample '06_스킬-지침\skill [beta]\do-not-merge.txt'
+    Invoke-Scan
+    Assert-Equal $List.Items.Count 0
+    foreach ($dir in ($folders + 'skill [beta]\agents')) {
+        $script:Downloads = Join-Path $inbox $dir
+        Invoke-Scan
+        Assert-Equal $List.Items.Count 0
+        Assert-Equal $BtnRun.Enabled $false
+    }
+
+    $script:Downloads = $inbox
+    $null = New-Sample 'invoice.pdf'
+    $null = New-Sample 'draft-invoice.pdf'
+    $null = New-Sample 'other.PDF'
+    $pic = New-Sample 'grok-image.png'
+    $null = New-Sample 'file.txt'
+    Invoke-Scan
+    Assert-Equal (Get-Entry 'grok-image.png').Dest '01_이미지\Grok'
+    $settings = [pscustomobject]@{ Mode='type'; Rules=@(
+        [pscustomobject]@{Kind='keep'; Value='draft'; Dest=''}
+        [pscustomobject]@{Kind='contains'; Value='invoice'; Dest='Finance/Receipts'}
+        [pscustomobject]@{Kind='extension'; Value='.pdf'; Dest='Reading'}
+        [pscustomobject]@{Kind='extension'; Value='txt'; Dest='work'}
+    ) }
+    Save-FolderProfile $inbox $settings
+    Assert-Equal (Get-FolderProfile $root).Mode 'model'
+    Invoke-Scan
+    Assert-Equal $List.Items.Count 3
+    Assert-Equal (Get-Entry 'invoice.pdf').Dest 'Finance\Receipts'
+    Assert-Equal (Get-Entry 'other.PDF').Dest 'Reading'
+    Assert-Equal (Get-Entry 'grok-image.png').Dest '01_이미지'
+    Assert-Equal (Get-Entry 'draft-invoice.pdf') $null
+    Assert-Equal (Get-Entry 'file.txt') $null
+    $settings.Mode = 'month'
+    Save-FolderProfile $inbox $settings
+    Invoke-Scan
+    Assert-Equal (Get-Entry 'grok-image.png').Dest ('수정 월별\'+$pic.LastWriteTime.ToString('yyyy-MM'))
+    $settings = New-DefaultProfile
+    Save-FolderProfile $inbox $settings
+    Invoke-Scan
+    Assert-Equal (Get-Entry 'grok-image.png').Dest '01_이미지\Grok'
+    $entry = Get-Entry 'invoice.pdf'
+    $null = New-Sample 'invoice.pdf' 'longer than before'
+    Move-Plan @($entry)
+    Assert-Equal ([IO.File]::Exists("$inbox\invoice.pdf")) $true
+    $entry = Get-Entry 'other.PDF'
+    $null = New-Sample '04_문서\SKILL.md'
+    Move-Plan @($entry)
+    Assert-Equal ([IO.File]::Exists("$inbox\other.PDF")) $true
+    $IncludeSkills.Checked = $false
     Assert-Equal $BtnRun.Enabled $false
+    foreach ($bad in @('..','..\outside','C:\tmp','\root','a\\b','bad.','aux.txt','00_정리로그','.git','a:b','*','a/../b')) {
+        Assert-Equal (Test-RelativeFolder $bad) $false
+    }
+    Assert-Equal (Test-SafePath "$inbox\..\x") $false
+    Assert-Equal (Test-SafePath "$root\inbox2\x") $false
+    Assert-Equal (Test-RouteFolder '260101 촬영\작업' 'model') $false
+    Assert-Equal (Test-RouteFolder '2026-01' 'month') $false
+    Assert-Equal (Test-RouteFolder '수정 월별\2026-01' 'month') $true
+    $invalid = [pscustomobject]@{Mode='type';Rules=@([pscustomobject]@{Kind='extension';Value='png';Dest='..\escape'})}
+    $rejected = $false
+    try { Save-FolderProfile $inbox $invalid } catch { $rejected = $true }
+    Assert-Equal $rejected $true
+    Assert-Equal (Get-FolderProfile $inbox).Mode 'model'
+    Assert-Equal (Get-RelativeDestination '01_이미지\GPT image' "$root\01_이미지\GPT image") ''
+    # A previous release could split a project. An explicit legacy undo can still restore it.
+    $legacy = New-Sample '04_문서\old.md'
+    $legacyOriginal = "$inbox\260101 촬영\old.md"
+    $null = Restore-Plan @([pscustomobject]@{이동위치=$legacy.FullName; 원래위치=$legacyOriginal})
+    Assert-Equal ([IO.File]::Exists($legacyOriginal)) $true
+    $outside = New-Sample 'outside-project\keep.txt'
+    $null = Restore-Plan @([pscustomobject]@{이동위치=$outside.FullName; 원래위치="$root\outside.txt"})
+    Assert-Equal ([IO.File]::Exists($outside.FullName)) $true
+    if (!$SkipJunctionTest -and [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') {
+        $link = Join-Path $inbox 'linked'
+        $targetDir = [IO.Directory]::CreateDirectory("$root\separate")
+        $null = New-Item -ItemType Junction -Path $link -Target $targetDir.FullName -ErrorAction Stop
+        try {
+            Assert-Equal (Test-SafePath "$link\file.txt") $false
+            Assert-Equal (Test-RouteFolder 'linked' 'type') $false
+            $script:Downloads = $link
+            Invoke-Scan
+            Assert-Equal $List.Items.Count 0
+            Assert-Equal $Summary.Text '이 폴더는 보호됩니다'
+        } finally {
+            # Remove only the junction object before cleaning the isolated fixtures.
+            [IO.Directory]::Delete($link,$false)
+        }
+    }
     'PASS'
 } finally {
     $Form.Dispose()
