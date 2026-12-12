@@ -12,7 +12,11 @@ foreach ($name in @('DownloadsOrganizer.ps1', 'Launcher.ps1')) {
         Copy-Item -LiteralPath $src -Destination $InstallDir -Force
     }
 }
-Set-Content -LiteralPath (Join-Path $InstallDir 'version.txt') -Value '1.0.0' -Encoding ASCII
+$fontDir = Join-Path $SourceDir 'fonts'
+if (Test-Path -LiteralPath $fontDir) {
+    Copy-Item -LiteralPath $fontDir -Destination $InstallDir -Recurse -Force
+}
+Set-Content -LiteralPath (Join-Path $InstallDir 'version.txt') -Value '1.2.0' -Encoding ASCII
 
 $iconPath = Join-Path $InstallDir 'icon.ico'
 $iconSrc = Join-Path $SourceDir 'icon.ico'

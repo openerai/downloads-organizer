@@ -1,10 +1,12 @@
 ﻿# 다운로드 정리 - 이미지/영상/오디오를 모델 종류별로 세분화
 # 삭제 없음 / 미리보기 후 실행 / 이동 내역 CSV 기록 / 마지막 정리 되돌리기 지원
 
+param([switch]$LibraryOnly, [switch]$NoShow)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 trap {
+    if ($LibraryOnly -or $NoShow) { throw $_ }
     $errText = $_.Exception.Message + "`r`n" + $_.ScriptStackTrace
     try {
         $logPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '다운로드정리-오류로그.txt'
@@ -60,12 +62,14 @@ $OtherCategories = [ordered]@{
 
 # ---------- 모델 판별 규칙 (파일명 기준, 위에서부터 먼저 맞는 것) ----------
 $ImageModels = @(
+    @{ Name = 'Midjourney'; Pattern = '(?i)^.+_.+_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}_[0-3](?: \(\d+\))?$' }
+    @{ Name = 'PixVerse'; Pattern = '(?i)^pixverse[-_ ]' }
     @{ Name = '캡처-사진';            Pattern = '(?i)screenshot|screen[\s_-]?shot|스크린샷|캡처|capture|kakaotalk|^img_|^dsc|^pxl_|사진' }
     @{ Name = 'Nano Banana';          Pattern = '(?i)nano[\s_-]?banana|nanobanana|\bnb3\b|gemini.*(image|img)' }
     @{ Name = 'Midjourney';           Pattern = '(?i)midjourney|\bmj\b|mj[-_]|--v[0-9]' }
     @{ Name = 'FLUX';                 Pattern = '(?i)flux' }
     @{ Name = 'Ideogram';             Pattern = '(?i)ideogram' }
-    @{ Name = 'DALL-E-ChatGPT';       Pattern = '(?i)dall|chatgpt|openai|gpt[\s_-]?image|gpt-4o.*image' }
+    @{ Name = 'DALL-E-ChatGPT';       Pattern = '(?i)dall[\s_-]?e|chatgpt|openai|gpt[\s_-]?image|gpt-4o.*image' }
     @{ Name = 'Imagen';               Pattern = '(?i)imagen' }
     @{ Name = 'Seedream';             Pattern = '(?i)seedream' }
     @{ Name = 'Qwen Image';           Pattern = '(?i)qwen' }
@@ -134,7 +138,7 @@ $VideoModels = @(
     @{ Name = '편집본';               Pattern = '(?i)capcut|premiere|davinci|final[\s_-]?cut|편집|export' }
     @{ Name = 'Nano Banana';          Pattern = '(?i)nano[\s_-]?banana|nanobanana' }
     @{ Name = 'Ideogram';             Pattern = '(?i)ideogram' }
-    @{ Name = 'DALL-E-ChatGPT';       Pattern = '(?i)dall|chatgpt|openai' }
+    @{ Name = 'DALL-E-ChatGPT';       Pattern = '(?i)dall[\s_-]?e|chatgpt|openai' }
     @{ Name = 'Imagen';               Pattern = '(?i)imagen' }
     @{ Name = 'Seedream';             Pattern = '(?i)seedream' }
     @{ Name = 'Qwen';                 Pattern = '(?i)qwen' }
@@ -144,7 +148,7 @@ $VideoModels = @(
 
 $AudioModels = @(
     @{ Name = 'Suno';                 Pattern = '(?i)suno' }
-    @{ Name = 'Udio';                 Pattern = '(?i)udio' }
+    @{ Name = 'Udio';                 Pattern = '(?i)(?<![a-z0-9])udio(?![a-z])' }
     @{ Name = 'ElevenLabs';           Pattern = '(?i)elevenlabs|eleven[\s_-]?labs' }
     @{ Name = 'Fish Audio';           Pattern = '(?i)fish[\s_-]?audio|fish-audio' }
     @{ Name = 'Lyria';                Pattern = '(?i)lyria' }
@@ -166,81 +170,131 @@ $KnownRoots = @('01_이미지','02_영상','03_오디오','04_문서','05_AI모�
 $SkipExtensions = @('.crdownload','.part','.tmp','.download','.opdownload')
 $SkipNames = @('desktop.ini','DownloadsOrganizer.ps1','Organize-Downloads.ps1','Organize-Downloads.bat')
 
-function Get-PngChunkText($Bytes) {
-    # PNG tEXt/zTXt/iTXt 청크(생성 정보, 워크플로)를 직접 파싱
-    $out = @()
-    try {
-        if ($Bytes.Length -lt 8) { return '' }
-        $offset = 8
-        while ($offset + 12 -le $Bytes.Length) {
-            $lenBytes = [byte[]]$Bytes[$offset..($offset + 3)]
-            [Array]::Reverse($lenBytes)
-            $len = [BitConverter]::ToUInt32($lenBytes, 0)
-            if ($len -gt 67108864) { break }
-            $type = [System.Text.Encoding]::ASCII.GetString($Bytes, $offset + 4, 4)
-            $dataStart = $offset + 8
-            if ($dataStart + $len -gt $Bytes.Length) { break }
-            if ($type -eq 'tEXt' -or $type -eq 'iTXt') {
-                $out += [System.Text.Encoding]::UTF8.GetString($Bytes, $dataStart, $len)
-            } elseif ($type -eq 'zTXt') {
-                $nullAt = [Array]::IndexOf($Bytes, [byte]0, $dataStart, $len)
-                if ($nullAt -ge 0) {
-                    $compStart = $nullAt + 4  # 널 + 압축방식 1바이트 + zlib 헤더 2바이트
-                    $compLen = $dataStart + $len - $compStart
-                    if ($compLen -gt 0) {
-                        try {
-                            $ms = New-Object System.IO.MemoryStream($Bytes, $compStart, $compLen)
-                            $deflate = New-Object System.IO.Compression.DeflateStream(
-                                $ms, [System.IO.Compression.CompressionMode]::Decompress)
-                            $reader = New-Object System.IO.StreamReader($deflate)
-                            $out += $reader.ReadToEnd()
-                            $reader.Dispose()
-                        } catch { }
+# Read only metadata segments. Never decode compressed pixels as text.
+function Read-ImageMetadata($stream, $ext) {
+    $reader = [IO.BinaryReader]::new($stream)
+    $header = [BitConverter]::ToString($reader.ReadBytes(12))
+    $png = $header.StartsWith('89-50-4E-47-0D-0A-1A-0A')
+    $jpeg = $header.StartsWith('FF-D8-FF')
+    $webp = $header -like '52-49-46-46-*-57-45-42-50'
+    if ($png) { $stream.Position = 8 }
+    elseif ($jpeg) { $stream.Position = 2 }
+    elseif (!$webp) {
+        if ($ext -eq '.svg') {
+            $stream.Position = 0
+            $xml = [Text.Encoding]::UTF8.GetString($reader.ReadBytes(256KB))
+            return ([regex]::Matches($xml,'(?is)<metadata\b.*?</metadata>').Value -join "`n")
+        }
+        return ''
+    }
+    $parts = [Collections.Generic.List[string]]::new()
+    $budget = 4MB
+    for ($i=0; $i -lt 8192 -and $stream.Position + 8 -le $stream.Length; $i++) {
+        $pad = 0
+        if ($png) {
+            $len = [Net.IPAddress]::NetworkToHostOrder($reader.ReadInt32())
+            $type = [Text.Encoding]::ASCII.GetString($reader.ReadBytes(4))
+            if ($type -ceq 'IEND') { break }
+            $keep = $type -cin @('tEXt','iTXt','zTXt','eXIf','caBX')
+            $pad = 4
+        } elseif ($jpeg) {
+            if ($reader.ReadByte() -ne 255) { break }
+            $marker = $reader.ReadByte()
+            if ($marker -in 218,217) { break }
+            $len = 256 * [int]$reader.ReadByte() + $reader.ReadByte() - 2
+            $keep = $marker -in 225,235,237,254
+        } else {
+            $type = [Text.Encoding]::ASCII.GetString($reader.ReadBytes(4))
+            $len = $reader.ReadInt32()
+            $keep = $type -cin @('EXIF','XMP ','C2PA')
+            $pad = $len % 2
+        }
+        $next = $stream.Position + $len + $pad
+        if ($len -lt 0 -or $next -gt $stream.Length) { break }
+        if ($keep -and $len -gt 0 -and $len -le $budget) {
+            $budget -= $len
+            $data = $reader.ReadBytes($len)
+            if ($png -and $type -in 'zTXt','iTXt') {
+                $zero = [Array]::IndexOf($data,[byte]0)
+                if ($zero -ge 0 -and ($type -eq 'zTXt' -or $data[$zero+1] -eq 1)) {
+                    $start = $zero + 2
+                    if ($type -eq 'iTXt') {
+                        $start++
+                        for ($j=0;$j -lt 2;$j++) { $start = 1 + [Array]::IndexOf($data,[byte]0,$start) }
                     }
+                    $start += 2
+                    try {
+                        $ms = [IO.MemoryStream]::new($data,$start,($len-$start))
+                        $zip = [IO.Compression.DeflateStream]::new($ms,[IO.Compression.CompressionMode]::Decompress)
+                        try {
+                            $buf = [byte[]]::new([Math]::Min(1048576,$budget))
+                            $n = 0
+                            while ($n -lt $buf.Length) {
+                                $read = $zip.Read($buf,$n,($buf.Length-$n))
+                                if (!$read) { break }
+                                $n += $read
+                            }
+                            $budget -= $n
+                            $parts.Add([Text.Encoding]::UTF8.GetString($buf,0,$n))
+                        } finally { $zip.Dispose() }
+                    } catch {}
+                    $stream.Position = $next
+                    continue
                 }
             }
-            if ($type -eq 'IEND') { break }
-            $offset = $dataStart + $len + 4
+            $parts.Add([Text.Encoding]::UTF8.GetString($data))
         }
-    } catch { }
-    return ($out -join "`n")
+        $stream.Position = $next
+    }
+    return ($parts -join "`n")
 }
 
-function Get-MetadataText($File, $Full = $false) {
-    # 메타데이터 엔진: C2PA(Content Credentials), EXIF/XMP, PNG 생성 정보,
-    # MP4/MOV 태그, ID3/WAV/FLAC 코멘트에서 문자열을 추출한다.
-    # 이미지는 전체(40MB 이하), 영상/오디오는 앞/뒤 8MB를 읽는다.
+function Get-ImageOrigin($File) {
+    # Only exact hostnames, never store the URL or inspect query strings.
+    try {
+        $zone = Get-Content -LiteralPath $File.FullName -Stream Zone.Identifier -Raw -ErrorAction Stop
+        foreach ($m in [regex]::Matches($zone,'(?im)^(?:ReferrerUrl|HostUrl)=(https?://[^\s]+)')) {
+            switch (([uri]$m.Groups[1].Value).DnsSafeHost) {
+                { $_ -in 'www.midjourney.com','midjourney.com','cdn.midjourney.com' } { return 'Midjourney' }
+                'hailuoai.video' { return 'Hailuo-MiniMax' }
+                'grok.com' { return 'Grok' }
+                'chatgpt.com' { return 'DALL-E-ChatGPT' }
+                'www.recraft.ai' { return 'Recraft' }
+                'app.pixverse.ai' { return 'PixVerse' }
+                'kling.ai' { return 'Kling' }
+                'dreamina.capcut.com' { return 'Dreamina' }
+            }
+        }
+    } catch {}
+}
+
+function Get-MetadataText($File) {
     try {
         $ext = $File.Extension.ToLowerInvariant()
         $isImage = $ImageExt -contains $ext
         $stream = [System.IO.File]::OpenRead($File.FullName)
         try {
-            if ($Full -and $stream.Length -le 41943040) {
-                $bytes = New-Object byte[] ([int]$stream.Length)
-                [void]$stream.Read($bytes, 0, $bytes.Length)
-            } else {
-                $chunk = 2097152
-                $headLen = [int][Math]::Min($stream.Length, $chunk)
-                $head = New-Object byte[] $headLen
-                [void]$stream.Read($head, 0, $headLen)
-                $bytes = $head
-                if ($stream.Length -gt ($chunk * 2)) {
-                    $tail = New-Object byte[] $chunk
-                    [void]$stream.Seek(-$chunk, [System.IO.SeekOrigin]::End)
-                    [void]$stream.Read($tail, 0, $chunk)
-                    $bytes = $head + $tail
-                }
+            if ($isImage) { return Read-ImageMetadata $stream $ext }
+            $chunk = 2097152
+            $headLen = [int][Math]::Min($stream.Length, $chunk)
+            $head = New-Object byte[] $headLen
+            [void]$stream.Read($head, 0, $headLen)
+            $bytes = $head
+            if ($stream.Length -gt ($chunk * 2)) {
+                $tail = New-Object byte[] $chunk
+                [void]$stream.Seek(-$chunk, [System.IO.SeekOrigin]::End)
+                [void]$stream.Read($tail, 0, $chunk)
+                $bytes = $head + $tail
             }
         } finally { $stream.Dispose() }
-        $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-        $strings = [regex]::Matches($ascii, '[ -~]{4,}') | ForEach-Object { $_.Value }
+        $ascii = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        $strings = [regex]::Matches($ascii, '[\x20-\x7e]{6,}') | ForEach-Object { $_.Value }
         $text = ($strings -join "`n")
         if ($AudioExt -contains $ext) {
             $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
             $strings16 = [regex]::Matches($utf16, '[ -~가-힣]{4,}') | ForEach-Object { $_.Value }
             $text = $text + "`n" + ($strings16 -join "`n")
         }
-        if ($ext -eq '.png') { $text = $text + "`n" + (Get-PngChunkText $bytes) }
         return $text
     } catch { return '' }
 }
@@ -277,10 +331,10 @@ $DistinctiveModels = @(
     @{ Name = 'Dreamina';       Pattern = '(?i)dreamina|jimeng' }
     @{ Name = 'MAGI';           Pattern = '(?i)magi[\s_-]?[0-9]|sand[\s_-]?ai' }
     @{ Name = 'Wand Vega';      Pattern = '(?i)wand[\s_-]?vega' }
-    @{ Name = 'Grok';           Pattern = '(?i)grok[\s_-]?(ai|image|video)|xai' }
+    @{ Name = 'Grok';           Pattern = '(?i)grok[\s_-]?(ai|image|video)|(?<![a-z0-9])x\.?ai(?![a-z0-9])' }
     @{ Name = 'Krea';           Pattern = '(?i)krea[\s_-]?ai' }
     @{ Name = 'Suno';           Pattern = '(?i)suno[\s_-]?(ai|music)' }
-    @{ Name = 'Udio';           Pattern = '(?i)udio' }
+    @{ Name = 'Udio';           Pattern = '(?i)(?<![a-z0-9])udio(?![a-z])' }
     @{ Name = 'ElevenLabs';     Pattern = '(?i)elevenlabs|eleven[\s_-]?labs' }
     @{ Name = 'Fish Audio';     Pattern = '(?i)fish[\s_-]?audio' }
     @{ Name = 'Lyria';          Pattern = '(?i)lyria' }
@@ -309,7 +363,7 @@ $DistinctiveModels = @(
     @{ Name = 'MusicGen-AudioCraft'; Pattern = '(?i)musicgen|audiocraft' }
 )
 
-$ModelKeywords = @('banana','midjourney','flux','ideogram','dall','openai','imagen','seed','qwen','comfy','firefly','kling','runway','wan','veo','sora','hailuo','minimax','pika','luma','vidu','pixverse','higgsfield','skyreels','framepack','dreamina','magi','vega','grok','krea','suno','udio','eleven','fish','lyria','mureka','leonardo','recraft','gemini','bing','meta','hidream','chroma','kolors','hunyuan','cosmos','kandinsky','animatediff','topaz','freepik','magnific','canva','ltx','cogvideo','mochi','agnes','pixart','yue','songgen','xtts','cosyvoice','audioldm','riffusion','musicgen','chatgpt','jimeng','kuaishou','alibaba','adobe','google','microsoft')
+$ModelKeywords = @('banana','midjourney','flux','ideogram','dall','openai','imagen','seed','qwen','comfy','firefly','kling','runway','wan','veo','sora','hailuo','minimax','pika','luma','vidu','pixverse','higgsfield','skyreels','framepack','dreamina','magi','vega','grok','krea','suno','udio','eleven','fish','lyria','mureka','leonardo','recraft','gemini','bing','meta','hidream','chroma','kolors','hunyuan','cosmos','kandinsky','animatediff','topaz','freepik','magnific','canva','ltx','cogvideo','mochi','agnes','pixart','yue','songgen','xtts','cosyvoice','audioldm','riffusion','musicgen','chatgpt','xai','x.ai','sdxl','stable','jimeng','kuaishou','alibaba','adobe','google','microsoft')
 function Test-ModelKeyword($Text) {
     $lower = $Text.ToLowerInvariant()
     foreach ($kw in $ModelKeywords) {
@@ -359,6 +413,12 @@ function Find-ModelInStrongText($Text) {
 function Get-MetadataModelFromText($File, $Rules, $meta) {
     if (-not $meta) { return $null }
 
+    if ($meta -match 'ContentProducer"\s*:\s*"MiniMax"') {
+        return @{ Model = 'Hailuo-MiniMax'; Source = '제작자 태그' }
+    }
+    if ($meta -match 'Made with Google AI') {
+        return @{ Model = 'Google AI'; Source = '제작자 태그' }
+    }
     # 1) 워크플로 안 체크포인트 파일명
     foreach ($m in [regex]::Matches($meta, '(?i)[A-Za-z0-9._-]+\.(safetensors|ckpt|gguf)')) {
         $found = Find-ModelInText $m.Value
@@ -407,18 +467,14 @@ if (-not $script:ExifTool) {
 function Get-MetadataModel($File, $Rules) {
     $result = Get-MetadataModelFromText $File $Rules (Get-MetadataText $File)
     if ($result) { return $result }
-    # 빠른 구간에서 못 찾은 이미지만 전체를 한 번 더 읽는다
-    $ext = $File.Extension.ToLowerInvariant()
-    if (($ImageExt -contains $ext) -and $File.Length -gt 4194304 -and $File.Length -le 41943040) {
-        $result = Get-MetadataModelFromText $File $Rules (Get-MetadataText $File $true)
-        if ($result) { return $result }
-    }
     # ExifTool이 설치돼 있으면 미상 파일에만 정식 파서로 한 번 더 확인
     if ($script:ExifTool) {
         try {
             $json = & $script:ExifTool -json -s -Software -CreatorTool -Credit -Artist -Copyright -Encoder -Model -Comment -Description -- $File.FullName 2>$null
             if ($json) {
-                $found = Find-ModelInStrongText ($json -join "`n")
+                $tags = ($json -join "`n") | ConvertFrom-Json
+                $values = foreach ($key in 'Software','CreatorTool','Credit','Artist','Copyright','Encoder','Model') { $tags.$key }
+                $found = Find-ModelInStrongText ($values -join "`n")
                 if ($found) { return @{ Model = $found; Source = 'ExifTool' } }
             }
         } catch { }
@@ -426,35 +482,14 @@ function Get-MetadataModel($File, $Rules) {
     return $null
 }
 
-function Get-FileNameModelToken($File) {
-    # 규칙에 없는 새 모델만: "..._모델명-버전_..." 에서 추출.
-    # UUID/해시 조각(a05c54db-da14 같은 것)은 모델명으로 취급하지 않는다.
-    if ($File.BaseName -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-') { return '' }
-    $stop = @('video','image','img','photo','final','copy','download','sec','second','seconds','clip','output','result','test','new','edit','version','ver','draft','render','export','file','part','scene','shot','take','frame','upscale','picture','movie','audio','music','song')
-    $m = [regex]::Match($File.BaseName, '(?i)(?:^|_)([a-z]{2,}(?:-[a-z]{2,}){0,2})-(\d+(?:\.\d+)?)(?=[-_\s]|$)')
-    if (-not $m.Success) { return '' }
-    $parts = $m.Groups[1].Value.ToLowerInvariant() -split '-'
-    foreach ($part in $parts) {
-        if ($stop -contains $part) { return '' }
-        if ($part -notmatch '[aeiouy]') { return '' }          # 모음 없는 조각은 해시로 본다
-        if ($part.Length -ge 7 -and $part -match '^[a-f]+$') { return '' }  # 16진수 조각
-    }
-    $acronyms = @{ 'magi'='MAGI'; 'ltx'='LTX'; 'wan'='Wan'; 'veo'='Veo'; 'sora'='Sora'; 'mj'='MJ'; 'sd'='SD'; 'ai'='AI' }
-    $titled = foreach ($part in $parts) {
-        if ($acronyms.ContainsKey($part)) { $acronyms[$part] }
-        else { $part.Substring(0,1).ToUpperInvariant() + $part.Substring(1) }
-    }
-    return ($titled -join ' ')
-}
-
 function Get-ModelName($File, $Rules) {
     foreach ($rule in $Rules) {
-        if ($File.Name -match $rule.Pattern) { return $rule.Name }
+        if ($File.BaseName -match $rule.Pattern) { return $rule.Name }
     }
     return ''
 }
 
-function Get-Destination($File, $Current = '') {
+function Get-Destination($File) {
     $ext = $File.Extension.ToLowerInvariant()
     $media = $null
     if ($ImageExt -contains $ext) { $media = @{ Folder = '01_이미지'; Rules = $ImageModels } }
@@ -463,15 +498,30 @@ function Get-Destination($File, $Current = '') {
 
     if ($media) {
         $model = Get-ModelName $File $media.Rules
-        if ($model) { return @{ Dest = "$($media.Folder)\$model"; Basis = '파일명' } }
-        # 이미 모델 폴더에 들어가 있으면 메타데이터를 다시 읽지 않고 기존 분류 유지
-        if ($Current -like "$($media.Folder)\*") {
-            $leaf = ($Current -split '\\')[-1]
-            if ($leaf -notmatch '\d' -and $leaf -ne '99_모델미상') {
-                return @{ Dest = $Current; Basis = '기존 분류 유지' }
+        if ($ext -in $ImageExt) {
+            $basis = '파일명'
+            if (!$model) {
+                $model = Get-ImageOrigin $File
+                $basis = '다운로드 출처'
+            }
+            if ($model) {
+                $text = Get-MetadataText $File
+                $producer = if ($text -match 'ContentProducer"\s*:\s*"MiniMax"|Made with Google AI') {
+                    Get-MetadataModelFromText $File $media.Rules $text
+                }
+                if ($producer -and $producer.Model -ne $model -and
+                    !($producer.Model -eq 'Google AI' -and $model -in 'Nano Banana','Imagen')) {
+                    $basis = "확인 필요 · $($producer.Model)"
+                }
+                return @{ Dest = "01_이미지\$model"; Basis = $basis }
             }
         }
+        if ($model) { return @{ Dest = "$($media.Folder)\$model"; Basis = '파일명' } }
         $metaResult = Get-MetadataModel $File $media.Rules
+        if ($metaResult -and $ext -in $ImageExt -and
+            $metaResult.Model -notin ($ImageModels.Name + @('Google AI','Qwen','Hunyuan','Meta AI','Bing-Microsoft Designer','Canva','Kandinsky'))) {
+            $metaResult = $null
+        }
         if ($metaResult) {
             # 파일명 판별 폴더명과 통일해 같은 모델이 두 폴더로 갈라지지 않게 한다
             $metaModel = $metaResult.Model
@@ -480,8 +530,6 @@ function Get-Destination($File, $Current = '') {
             if ($media.Folder -eq '02_영상' -and $metaModel -eq 'Midjourney') { $metaModel = 'Midjourney Video' }
             return @{ Dest = "$($media.Folder)\$metaModel"; Basis = "메타데이터($($metaResult.Source))" }
         }
-        $model = Get-FileNameModelToken $File
-        if ($model) { return @{ Dest = "$($media.Folder)\$model"; Basis = '파일명 패턴' } }
         return @{ Dest = "$($media.Folder)\99_모델미상"; Basis = '미상' }
     }
     if ($File.Name -match '(?i)comfy|workflow|lora|checkpoint') {
@@ -501,132 +549,341 @@ function Format-Size($Bytes) {
 }
 
 # ---------- 화면 ----------
-$Form = New-Object System.Windows.Forms.Form
-$script:Version = '1.0.0'
+function Get-RelativeDestination($Dest, $Root) {
+    $category, $leaf = $Dest -split '\\',2
+    if ($category -eq (Split-Path -Leaf $Root)) {
+        if ($leaf) { return $leaf }
+        return ''
+    }
+    return $Dest
+}
+
+if ($LibraryOnly) { return }
+
+# Journal palette and native controls. Keep the launcher update self-contained.
+if (!('JournalUI.Pill' -as [type])) {
+Add-Type -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace JournalUI {
+    public static class PaintKit {
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr AddFontMemResourceEx(byte[] data, uint length, IntPtr reserved, out uint count);
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr handle,int attribute,ref int value,int size);
+        public static Color Hex(string s) { return ColorTranslator.FromHtml(s); }
+        public static readonly Color Bg=Hex("#171420"), Panel=Hex("#221F2D"),
+            Ink=Hex("#F6F4FC"), Soft=Hex("#BFB9CE"), Lavender=Hex("#B69BFF"),
+            Deep=Hex("#171126"), Purple=Hex("#946BFF"), Bar=Hex("#302B3E");
+        public static GraphicsPath Round(Rectangle r,int d) {
+            var p=new GraphicsPath();
+            p.AddArc(r.X,r.Y,d,d,180,90);
+            p.AddArc(r.Right-d,r.Y,d,d,270,90);
+            p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);
+            p.AddArc(r.X,r.Bottom-d,d,d,90,90);
+            p.CloseFigure();
+            return p;
+        }
+        public static void Label(Graphics g,string s,Font font,Rectangle r,Color c,bool right=false,bool center=false) {
+            TextRenderer.DrawText(g,s,font,r,c,TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine|
+                TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|
+                (right ? TextFormatFlags.Right : center ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left));
+        }
+        public static void Tick(Graphics g,int x,int y,bool on,bool active) {
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var p=Round(new Rectangle(x,y,16,16),8))
+            using(var b=new SolidBrush(active ? Lavender : Soft))
+            using(var pen=new Pen(active ? Soft : Bar,1.4f)) {
+                if(on) {
+                    g.FillPath(b,p);
+                    pen.Color=Deep; pen.Width=2;
+                    g.DrawLines(pen,new[]{new Point(x+4,y+8),new Point(x+7,y+11),new Point(x+12,y+5)});
+                } else g.DrawPath(pen,p);
+            }
+        }
+    }
+    public class Pill : Button {
+        bool hover, down, primary;
+        public bool Primary { get{return primary;} set{primary=value;Invalidate();} }
+        public bool Quiet {get;set;}
+        public Pill(){ FlatStyle=FlatStyle.Flat; DoubleBuffered=true; Cursor=Cursors.Hand; }
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=down=false;Invalidate();}
+        protected override void OnMouseDown(MouseEventArgs e){base.OnMouseDown(e);down=true;Invalidate();}
+        protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
+        protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            g.Clear(Parent.BackColor);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            var c=primary ? (down ? PaintKit.Purple : hover ? PaintKit.Hex("#CFBDFF") : PaintKit.Lavender)
+                          : down ? PaintKit.Panel : hover ? PaintKit.Hex("#494159") : Quiet ? Parent.BackColor : PaintKit.Hex("#353044");
+            if(!Enabled) c=Quiet ? Parent.BackColor : PaintKit.Panel;
+            var r=Rectangle.Inflate(ClientRectangle,-3,-3);
+            using(var p=PaintKit.Round(r,r.Height))
+            using(var b=new SolidBrush(c)) g.FillPath(b,p);
+            if(Focused && ShowFocusCues) {
+                r.Inflate(2,2);
+                using(var p=PaintKit.Round(r,r.Height))
+                using(var pen=new Pen(PaintKit.Lavender,2)) g.DrawPath(pen,p);
+            }
+            PaintKit.Label(g,Text,Font,ClientRectangle,!Enabled ? PaintKit.Hex("#928BA4") :
+                primary ? PaintKit.Deep : Quiet ? PaintKit.Soft : PaintKit.Ink,false,true);
+        }
+    }
+    public class Option : CheckBox {
+        public Option(){ DoubleBuffered=true;Cursor=Cursors.Hand; }
+        protected override void OnPaint(PaintEventArgs e) {
+            e.Graphics.Clear(Parent.BackColor);
+            PaintKit.Tick(e.Graphics,2,Height/2-8,Checked,Enabled);
+            PaintKit.Label(e.Graphics,Text,Font,new Rectangle(24,0,Width-24,Height),Enabled?PaintKit.Ink:PaintKit.Soft);
+            if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics,ClientRectangle);
+        }
+    }
+    public class Files : ListView {
+        public Files(){ DoubleBuffered=true; OwnerDraw=true; }
+        protected override void OnDrawItem(DrawListViewItemEventArgs e) {}
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e) {
+            var r=e.Bounds;
+            if(e.ColumnIndex==0) r.Width=Columns[0].Width;
+            using(var b=new SolidBrush(e.Item.Selected ? PaintKit.Hex("#423455") : PaintKit.Panel))
+                e.Graphics.FillRectangle(b,r);
+            using(var p=new Pen(PaintKit.Bar)) e.Graphics.DrawLine(p,r.Left,r.Bottom-1,r.Right,r.Bottom-1);
+            r.Inflate(-8,0);
+            if(e.ColumnIndex==0) {
+                PaintKit.Tick(e.Graphics,r.X+2,r.Y+r.Height/2-8,e.Item.Checked,Enabled);
+                r.X+=32; r.Width-=32;
+            }
+            var color=e.ColumnIndex==0 ? PaintKit.Ink : e.ColumnIndex==2 ? PaintKit.Lavender :
+                e.ColumnIndex==3 && e.SubItem.Text.StartsWith("확인 필요") ? PaintKit.Hex("#FFCA83") : PaintKit.Soft;
+            PaintKit.Label(e.Graphics,e.SubItem.Text,Font,r,color,e.ColumnIndex==4);
+        }
+    }
+    public class Meter : Control {
+        int n;
+        public int Maximum {get;set;}
+        public int Value {get{return n;} set{n=value;Invalidate();}}
+        public Meter(){DoubleBuffered=true;Maximum=1;}
+        protected override void OnPaint(PaintEventArgs e) {
+            e.Graphics.Clear(PaintKit.Bar);
+            using(var b=new SolidBrush(PaintKit.Purple))e.Graphics.FillRectangle(b,0,0,Width*(float)n/Math.Max(1,Maximum),Height);
+        }
+    }
+}
+'@
+}
+$script:Fonts = [Drawing.Text.PrivateFontCollection]::new()
+foreach ($face in 'Medium','SemiBold','Bold') {
+    $fontPath = Join-Path $PSScriptRoot "fonts\Pretendard-$face.otf"
+    if (Test-Path -LiteralPath $fontPath) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($fontPath)
+            [uint32]$count = 0
+            [void][JournalUI.PaintKit]::AddFontMemResourceEx($bytes,$bytes.Length,[IntPtr]::Zero,[ref]$count)
+            $script:Fonts.AddFontFile($fontPath)
+        } catch { }
+    }
+}
+function New-JournalFont($Size, $Weight='Medium') {
+    $name = if ($Weight -eq 'Bold') { 'Pretendard' } else { "Pretendard $Weight" }
+    $style = if ($Weight -eq 'Bold') { 'Bold' } else { 'Regular' }
+    foreach ($family in $script:Fonts.Families) {
+        if ($family.Name -eq $name) { return [Drawing.Font]::new($family,$Size,$style,'Pixel') }
+    }
+    $font = [Drawing.Font]::new($name,$Size,$style,'Pixel')
+    if ($font.Name -notlike 'Pretendard*') {
+        $font.Dispose()
+        return [Drawing.Font]::new('Malgun Gothic',$Size,$style,'Pixel')
+    }
+    return $font
+}
+
+$Form = [Windows.Forms.Form]::new()
+$script:Version = '1.2.0'
+$Form.Add_HandleCreated({
+    $dark = 1
+    [void][JournalUI.PaintKit]::DwmSetWindowAttribute($Form.Handle,20,[ref]$dark,4)
+})
 $Form.Text = "다운로드 정리 v$script:Version"
-$Form.Size = New-Object System.Drawing.Size(1020, 700)
+$Form.ClientSize = [Drawing.Size]::new(1120,736)
+$Form.MinimumSize = [Drawing.Size]::new(960,600)
 $Form.StartPosition = 'CenterScreen'
-$Form.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$Form.ForeColor = [System.Drawing.Color]::White
-$Form.Font = New-Object System.Drawing.Font('Malgun Gothic', 10)
-$Form.MinimumSize = New-Object System.Drawing.Size(860, 560)
+$Form.BackColor = [JournalUI.PaintKit]::Bg
+$Form.ForeColor = [JournalUI.PaintKit]::Ink
+$Form.Font = New-JournalFont 15
+$soft = [JournalUI.PaintKit]::Soft
+$accent = [JournalUI.PaintKit]::Lavender
+$buttonFont = New-JournalFont 15 SemiBold
+function New-Caption($Text,$X,$Y,$Width,$Height,$Font,$Color,$Anchor='Top,Left') {
+    $label = [Windows.Forms.Label]::new()
+    $label.SetBounds($X,$Y,$Width,$Height)
+    $label.Font = $Font
+    $label.ForeColor = $Color
+    $label.Text = $Text
+    $label.TextAlign = 'MiddleLeft'
+    $label.AutoEllipsis = $true
+    $label.UseMnemonic = $false
+    $label.Anchor = $Anchor
+    $Form.Controls.Add($label)
+    return $label
+}
+function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false) {
+    $button = [JournalUI.Pill]::new()
+    $button.Text = $Text
+    $button.Font = $buttonFont
+    $button.Quiet = $Quiet
+    $button.SetBounds($X,$Y,$Width,$Height)
+    $button.Anchor = $Anchor
+    $Form.Controls.Add($button)
+    return $button
+}
+$Title = New-Caption '다운로드 정리' 28 20 230 44 (New-JournalFont 32 Bold) $Form.ForeColor
+$Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 64 530 24 $Form.Font $soft
+$BtnUndo = New-Action '마지막 이동 되돌리기' 770 26 172 44 'Top,Right' $true
+$BtnOpen = New-Action '폴더 열기' 956 26 136 44
+$PathLabel = New-Caption $script:Downloads 32 104 758 48 (New-JournalFont 16 SemiBold) $accent 'Top,Left,Right'
+$PathLabel.BackColor = [JournalUI.PaintKit]::Panel
+$PathLabel.Padding = [Windows.Forms.Padding]::new(16,0,12,0)
+$BtnDefaultFolder = New-Action '다운로드로 초기화' 804 104 152 48 'Top,Right' $true
+$BtnFolder = New-Action '폴더 선택' 960 104 132 48
 
-$Title = New-Object System.Windows.Forms.Label
-$Title.Text = '다운로드 정리'
-$Title.Font = New-Object System.Drawing.Font('Malgun Gothic', 22, [System.Drawing.FontStyle]::Bold)
-$Title.Location = New-Object System.Drawing.Point(28, 20)
-$Title.AutoSize = $true
-$Form.Controls.Add($Title)
-
-$Subtitle = New-Object System.Windows.Forms.Label
-$Subtitle.Text = '이미지 · 영상 · 오디오는 모델 종류별로, 나머지는 용도별로 나눠요'
-$Subtitle.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$Subtitle.Location = New-Object System.Drawing.Point(30, 62)
-$Subtitle.AutoSize = $true
-$Form.Controls.Add($Subtitle)
-
-$PathLabel = New-Object System.Windows.Forms.Label
-$PathLabel.Text = $script:Downloads
-$PathLabel.ForeColor = [System.Drawing.Color]::FromArgb(129, 140, 248)
-$PathLabel.Location = New-Object System.Drawing.Point(30, 90)
-$PathLabel.Size = New-Object System.Drawing.Size(650, 22)
-$PathLabel.AutoEllipsis = $true
-$Form.Controls.Add($PathLabel)
-
-$Summary = New-Object System.Windows.Forms.Label
-$Summary.Text = '폴더를 확인하고 스캔 시작을 눌러주세요'
-$Summary.Font = New-Object System.Drawing.Font('Malgun Gothic', 11, [System.Drawing.FontStyle]::Bold)
-$Summary.Location = New-Object System.Drawing.Point(30, 118)
-$Summary.AutoSize = $true
-$Form.Controls.Add($Summary)
-
-$List = New-Object System.Windows.Forms.ListView
+$Summary = New-Caption '이동 미리보기' 30 166 770 40 (New-JournalFont 17 SemiBold) $Form.ForeColor 'Top,Left,Right'
+$BtnAll = New-Action '모두 선택' 878 166 104 40 'Top,Right' $true
+$BtnNone = New-Action '선택 해제' 984 166 108 40 'Top,Right' $true
+$List = [JournalUI.Files]::new()
 $List.View = 'Details'
 $List.FullRowSelect = $true
-$List.Location = New-Object System.Drawing.Point(28, 152)
-$List.Size = New-Object System.Drawing.Size(948, 380)
+$List.SetBounds(32,252,1056,350)
 $List.Anchor = 'Top,Bottom,Left,Right'
-$List.BackColor = [System.Drawing.Color]::FromArgb(31, 41, 55)
-$List.ForeColor = [System.Drawing.Color]::White
+$List.BackColor = [JournalUI.PaintKit]::Panel
+$List.ForeColor = $Form.ForeColor
 $List.BorderStyle = 'None'
-[void]$List.Columns.Add('분류 폴더', 300)
-[void]$List.Columns.Add('파일', 80)
-[void]$List.Columns.Add('용량', 110)
-[void]$List.Columns.Add('판별 근거', 120)
-[void]$List.Columns.Add('예시 파일', 330)
+$List.CheckBoxes = $true
+$List.ShowItemToolTips = $true
+$List.HideSelection = $false
+$List.HeaderStyle = 'None'
+$List.SmallImageList = [Windows.Forms.ImageList]::new()
+$List.SmallImageList.ImageSize = [Drawing.Size]::new(1,40)
+[void]$List.Columns.Add('파일명',330)
+[void]$List.Columns.Add('현재 폴더',160)
+[void]$List.Columns.Add('이동할 폴더',204)
+[void]$List.Columns.Add('판별 근거',228)
+[void]$List.Columns.Add('크기',104,'Right')
+$headings = foreach ($column in $List.Columns) {
+    $h = New-Caption $column.Text 32 216 100 36 $buttonFont $soft
+    $h.BackColor = [JournalUI.PaintKit]::Bar
+    $h.Padding = [Windows.Forms.Padding]::new(8,0,8,0)
+    $h
+}
+$headings[0].Padding = [Windows.Forms.Padding]::new(40,0,8,0)
+$headings[4].TextAlign = 'MiddleRight'
+$headings[4].Padding = [Windows.Forms.Padding]::new(8,0,32,0)
+function Resize-Columns {
+    $List.Columns[0].Width = [Math]::Max(154,$List.Width - 720)
+    $left = $List.Left
+    for ($i=0; $i -lt 5; $i++) {
+        $width = if ($i -eq 4) { $List.Right - $left } else { $List.Columns[$i].Width }
+        $headings[$i].SetBounds($left,216,$width,36)
+        $left += $width
+    }
+}
+$List.Add_Resize({ Resize-Columns })
+Resize-Columns
 $Form.Controls.Add($List)
+$Empty = New-Caption '스캔을 시작하면 파일별 이동 경로와 분류 근거가 표시됩니다.' 48 288 1024 216 (New-JournalFont 17 SemiBold) $soft 'Top,Bottom,Left,Right'
+$Empty.BackColor = $List.BackColor
+$Empty.TextAlign = 'MiddleCenter'
+$Empty.SetBounds(32,252,1056,350)
+$Empty.BringToFront()
 
-$IncludeUnknown = New-Object System.Windows.Forms.CheckBox
-$IncludeUnknown.Text = '모델미상 파일도 99_모델미상 폴더로 이동'
-$IncludeUnknown.Checked = $true
-$IncludeUnknown.Location = New-Object System.Drawing.Point(30, 534)
-$IncludeUnknown.AutoSize = $true
-$IncludeUnknown.Anchor = 'Bottom,Left'
-$Form.Controls.Add($IncludeUnknown)
-
-$IncludeOrganized = New-Object System.Windows.Forms.CheckBox
-$IncludeOrganized.Text = '하위 폴더까지 전부 다시 스캔해서 재정렬'
+$IncludeOrganized = [JournalUI.Option]::new()
+$IncludeOrganized.Text = '하위 폴더 포함'
 $IncludeOrganized.Checked = $true
-$IncludeOrganized.Location = New-Object System.Drawing.Point(30, 558)
-$IncludeOrganized.AutoSize = $true
-$IncludeOrganized.Anchor = 'Bottom,Left'
-$Form.Controls.Add($IncludeOrganized)
-
-$Status = New-Object System.Windows.Forms.Label
-$Status.Text = '켜자마자 스캔하지 않아요. 준비되면 스캔 시작을 눌러주세요.'
-$Status.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$Status.Location = New-Object System.Drawing.Point(30, 586)
-$Status.AutoSize = $true
-$Status.Anchor = 'Bottom,Left'
-$Form.Controls.Add($Status)
-
-$Progress = New-Object System.Windows.Forms.ProgressBar
-$Progress.Location = New-Object System.Drawing.Point(30, 612)
-$Progress.Size = New-Object System.Drawing.Size(560, 14)
-$Progress.Anchor = 'Bottom,Left'
+$IncludeOrganized.SetBounds(32,625,148,36)
+$IncludeUnknown = [JournalUI.Option]::new()
+$IncludeUnknown.Text = '검토 항목 일괄 선택'
+$IncludeUnknown.SetBounds(198,625,198,36)
+foreach ($option in $IncludeOrganized,$IncludeUnknown) {
+    $option.Anchor = 'Bottom,Left'
+    $Form.Controls.Add($option)
+}
+$BtnScan = New-Action '스캔 시작' 756 616 144 54 'Bottom,Right'
+$BtnRun = New-Action '선택 파일 이동' 908 616 184 54 'Bottom,Right'
+$BtnRun.Primary = $true
+$Status = New-Caption '스캔만으로 파일이 이동하지 않습니다. 근거가 부족한 파일은 기본 선택에서 제외합니다.' 30 682 1058 28 $Form.Font $soft 'Bottom,Left,Right'
+$Progress = [JournalUI.Meter]::new()
+$Progress.SetBounds(32,602,1056,3)
+$Progress.Anchor = 'Bottom,Left,Right'
 $Form.Controls.Add($Progress)
-
-function New-Button($Text, $X, $Width, $BackColor) {
-    $b = New-Object System.Windows.Forms.Button
-    $b.Text = $Text
-    $b.Location = New-Object System.Drawing.Point($X, 540)
-    $b.Size = New-Object System.Drawing.Size($Width, 44)
-    $b.Anchor = 'Bottom,Right'
-    $b.FlatStyle = 'Flat'
-    $b.FlatAppearance.BorderSize = 0
-    $b.BackColor = $BackColor
-    $b.ForeColor = [System.Drawing.Color]::White
-    $b.Font = New-Object System.Drawing.Font('Malgun Gothic', 10, [System.Drawing.FontStyle]::Bold)
-    $b.Cursor = 'Hand'
-    $Form.Controls.Add($b)
-    return $b
+function Update-Actions {
+    $ready = !$script:Busy -and $List.Items.Count -gt 0
+    $BtnScan.Primary = !$BtnRun.Enabled
+    $BtnScan.Text = if ($ready) { '다시 스캔' } else { '스캔 시작' }
+    $BtnAll.Enabled = $BtnNone.Enabled = $ready
+    $IncludeUnknown.Enabled = $ready -and $script:Reviews.Count -gt 0
+    $List.Visible = $ready -or $script:Busy
+    $Empty.Visible = !$ready -and !$script:Busy
 }
 
-$BtnUndo   = New-Button '되돌리기' 470 110 ([System.Drawing.Color]::FromArgb(75, 85, 99))
-$BtnOpen   = New-Button '폴더 열기' 590 110 ([System.Drawing.Color]::FromArgb(75, 85, 99))
-$BtnScan   = New-Button '스캔 시작' 710 110 ([System.Drawing.Color]::FromArgb(75, 85, 99))
-$BtnRun    = New-Button '정리 실행' 830 146 ([System.Drawing.Color]::FromArgb(99, 102, 241))
 
-function New-TopButton($Text, $X, $Width) {
-    $b = New-Object System.Windows.Forms.Button
-    $b.Text = $Text
-    $b.Location = New-Object System.Drawing.Point($X, 82)
-    $b.Size = New-Object System.Drawing.Size($Width, 36)
-    $b.Anchor = 'Top,Right'
-    $b.FlatStyle = 'Flat'
-    $b.FlatAppearance.BorderSize = 0
-    $b.BackColor = [System.Drawing.Color]::FromArgb(55, 65, 81)
-    $b.ForeColor = [System.Drawing.Color]::White
-    $b.Font = New-Object System.Drawing.Font('Malgun Gothic', 9, [System.Drawing.FontStyle]::Bold)
-    $b.Cursor = 'Hand'
-    $Form.Controls.Add($b)
-    return $b
+function Update-Selection {
+    $count = $List.CheckedItems.Count
+    $script:SyncChecks = $true
+    try {
+        $IncludeUnknown.Checked = $script:Reviews.Count -gt 0 -and !($script:Reviews | Where-Object { !$_.Checked } | Select-Object -First 1)
+    } finally { $script:SyncChecks = $false }
+    $BtnRun.Enabled = $count -gt 0 -and !$script:Busy
+    $BtnRun.Text = "$($count)개 이동"
+    $Summary.Text = "이동 후보 $($List.Items.Count)개    /    선택 $($count)개    /    검토 $($script:Reviews.Count)개    /    제자리 $($script:AlreadyOk)개"
+    Update-Actions
 }
-$BtnFolder = New-TopButton '폴더 선택' 696 120
-$BtnDefaultFolder = New-TopButton '다운로드로 초기화' 826 150
+
+function Set-Checks($Checked, $UnknownOnly = $false) {
+    $script:Batch = $true
+    $List.BeginUpdate()
+    try {
+        foreach ($row in $List.Items) {
+            if (!$UnknownOnly -or $row.Tag.Unknown) { $row.Checked = $Checked }
+        }
+    } finally {
+        $List.EndUpdate()
+        Resize-Columns
+        $script:Batch = $false
+        Update-Selection
+    }
+}
+
+$List.Add_ItemChecked({ if (!$script:Batch) { Update-Selection; $List.Invalidate() } })
+$BtnAll.Add_Click({ Set-Checks $true })
+$BtnNone.Add_Click({ Set-Checks $false })
+$IncludeUnknown.Add_CheckedChanged({ if (!$script:SyncChecks) { Set-Checks $IncludeUnknown.Checked $true } })
+
+function Set-Busy($Busy) {
+    $script:Busy = $Busy
+    foreach ($c in @($BtnFolder,$BtnDefaultFolder,$BtnScan,$BtnAll,$BtnNone,$BtnUndo,$IncludeOrganized,$IncludeUnknown,$List)) {
+        $c.Enabled = !$Busy
+    }
+    $BtnRun.Enabled = !$Busy -and $List.CheckedItems.Count -gt 0
+    Update-Actions
+}
+$Form.Add_FormClosing({ if ($script:Busy) { $_.Cancel = $true } })
+
+function Clear-Preview {
+    $script:Reviews = [Collections.Generic.List[object]]::new()
+    $List.Items.Clear()
+    $script:SyncChecks = $true
+    $IncludeUnknown.Checked = $false
+    $script:SyncChecks = $false
+    $BtnRun.Enabled = $false
+    $Empty.Text = '스캔을 시작하면 파일별 이동 경로와 분류 근거가 표시됩니다.'
+    Update-Actions
+}
 
 function Set-TargetFolder($Path) {
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    if ($script:Busy -or -not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
     $full = (Get-Item -LiteralPath $Path).FullName
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full -eq $root -or $full -eq $env:SystemRoot) {
@@ -636,11 +893,11 @@ function Set-TargetFolder($Path) {
     $script:Downloads = $full
     $PathLabel.Text = $full
     Save-Settings
-    $List.Items.Clear()
-    $script:Plan = @()
+    Clear-Preview
+    $BtnRun.Text = '선택 파일 이동'
     $BtnRun.Enabled = $false
-    $Summary.Text = '폴더를 바꿨어요. 스캔 시작을 눌러주세요'
-    $Status.Text = '아직 스캔하지 않았어요.'
+    $Summary.Text = '이동 미리보기'
+    $Status.Text = '폴더가 변경되었습니다. 스캔을 시작하세요.'
 }
 
 $BtnFolder.Add_Click({
@@ -653,7 +910,7 @@ $BtnFolder.Add_Click({
 $BtnDefaultFolder.Add_Click({ Set-TargetFolder $script:DefaultDownloads })
 
 # 폴더를 창에 끌어다 놓아도 대상 폴더가 바뀐다
-foreach ($control in @($Form, $List)) {
+foreach ($control in @($Form, $List, $Empty)) {
     $control.AllowDrop = $true
     $control.Add_DragEnter({
         if ($_.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
@@ -671,12 +928,16 @@ foreach ($control in @($Form, $List)) {
     })
 }
 
-$script:Plan = @()
-
 function Invoke-Scan {
+    Set-Busy $true
+    try { Read-Plan } finally { Set-Busy $false }
+}
+
+function Read-Plan {
     $BtnRun.Enabled = $false
+    $BtnRun.Text = '선택 파일 이동'
     $BtnScan.Enabled = $false
-    $List.Items.Clear()
+    Clear-Preview
     if (-not (Test-Path -LiteralPath $script:Downloads)) {
         $Summary.Text = '대상 폴더를 찾지 못했어요. 폴더 선택으로 다시 골라주세요.'
         $BtnScan.Enabled = $true
@@ -701,7 +962,7 @@ function Invoke-Scan {
     try {
         if (Test-Path -LiteralPath $cachePath) {
             $savedCache = Get-Content -LiteralPath $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($savedCache.Version -eq '3') {
+            if ($savedCache.Version -eq '5') {
                 foreach ($prop in $savedCache.Entries.PSObject.Properties) {
                     $cache[$prop.Name] = @{ Dest = $prop.Value.Dest; Basis = $prop.Value.Basis }
                 }
@@ -709,9 +970,11 @@ function Invoke-Scan {
         }
     } catch { $cache = @{} }
     $newCache = @{}
+    $Progress.Maximum = [Math]::Max(1,$files.Count)
     foreach ($f in $files) {
         $index++
-        if ($index % 200 -eq 0) {
+        if ($index % 20 -eq 1) {
+            $Progress.Value = $index
             $Summary.Text = "스캔 중... $index / $($files.Count)개"
             [System.Windows.Forms.Application]::DoEvents()
         }
@@ -723,77 +986,112 @@ function Invoke-Scan {
         if ($cache.ContainsKey($cacheKey)) {
             $d = $cache[$cacheKey]
         } else {
-            $d = Get-Destination $f $current
+            $d = Get-Destination $f
         }
         $newCache[$cacheKey] = $d
-        if ($current -eq $d.Dest) {
-            $script:AlreadyOk++
-        } elseif (($d.Dest -match '모델미상$' -or $d.Dest -eq '99_기타') -and $current -and
-                  ($current -notmatch '모델미상$') -and ((($current -split '\\')[-1]) -notmatch '\d')) {
-            # 이미 모델 폴더에 들어가 있는 파일은 판별이 안 된다고 모델미상으로 끌어내리지 않는다
+        $dest = Get-RelativeDestination $d.Dest $script:Downloads
+        if (!$dest) { $dest = '.'; if (!$current) { $current = '.' } }
+        if ($current -eq $dest) {
             $script:AlreadyOk++
         } else {
-            [void]$planList.Add([PSCustomObject]@{ File = $f; Dest = $d.Dest; Basis = $d.Basis })
+            [void]$planList.Add([PSCustomObject]@{
+                File = $f; Dest = $dest; Basis = $d.Basis; Current = $current
+                Unknown = $d.Basis -eq '미상' -or $d.Basis -like '확인 필요*'
+            })
         }
     }
-    $script:Plan = @($planList)
-    $totalSize = ($script:Plan | ForEach-Object { $_.File.Length } | Measure-Object -Sum).Sum
-    if (-not $totalSize) { $totalSize = 0 }
-    $Summary.Text = "이동할 파일 $($script:Plan.Count)개 · $(Format-Size $totalSize) · 이미 제자리인 파일 $($script:AlreadyOk)개는 제외"
-
-    $groups = $script:Plan | Group-Object Dest | Sort-Object Name
-    foreach ($g in $groups) {
-        $size = ($g.Group | ForEach-Object { $_.File.Length } | Measure-Object -Sum).Sum
-        $item = New-Object System.Windows.Forms.ListViewItem($g.Name)
-        [void]$item.SubItems.Add("$($g.Count)개")
-        [void]$item.SubItems.Add((Format-Size $size))
-        [void]$item.SubItems.Add((($g.Group | ForEach-Object { $_.Basis } | Select-Object -Unique) -join ', '))
-        [void]$item.SubItems.Add($g.Group[0].File.Name)
-        if ($g.Name -match '모델미상|99_기타') {
-            $item.ForeColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
+    $script:Batch = $true
+    $List.BeginUpdate()
+    try {
+        foreach ($entry in ($planList | Sort-Object Unknown, Dest, Current)) {
+            $item = [Windows.Forms.ListViewItem]::new($entry.File.Name)
+            $item.Tag = $entry
+            $item.ToolTipText = $entry.File.FullName
+            $here = if ($entry.Current) { $entry.Current } else { '선택한 폴더' }
+            [void]$item.SubItems.Add($here)
+            [void]$item.SubItems.Add($entry.Dest)
+            [void]$item.SubItems.Add($entry.Basis)
+            [void]$item.SubItems.Add((Format-Size $entry.File.Length))
+            $item.Checked = !$entry.Unknown
+            if ($entry.Unknown) {
+                $script:Reviews.Add($item)
+                $item.SubItems[3].Text = if ($entry.Basis -eq '미상') { '확인 필요 · 미상' } else { $entry.Basis }
+                $item.ToolTipText += "`n$($item.SubItems[3].Text)"
+            }
+            [void]$List.Items.Add($item)
         }
-        [void]$List.Items.Add($item)
+    } finally {
+        $List.EndUpdate()
+        Resize-Columns
+        $script:Batch = $false
     }
+    Update-Selection
     try {
         New-Item -ItemType Directory -Path $script:SettingsDir -Force | Out-Null
-        @{ Version = '3'; Entries = $newCache } | ConvertTo-Json -Depth 4 |
+        @{ Version = '5'; Entries = $newCache } | ConvertTo-Json -Depth 4 |
             Set-Content -LiteralPath $cachePath -Encoding UTF8
     } catch { }
+    $Empty.Text = '이동할 파일이 없습니다. 다른 폴더를 선택하거나 스캔 범위를 변경하세요.'
     $Progress.Value = 0
-    $Status.Text = '미리보기만으로는 아무것도 이동하지 않아요.'
-    $BtnScan.Enabled = $true
-    $BtnRun.Enabled = $true
+    $Status.Text = if ($List.Items.Count) {
+        '체크한 파일만 이동합니다. 다운로드 출처는 서비스 기준이며 생성 모델과 다를 수 있습니다.'
+    } else { '이동할 파일이 없습니다. 다른 폴더를 선택하거나 하위 폴더를 포함해 보세요.' }
 }
 
 $BtnScan.Add_Click({ Invoke-Scan })
-$IncludeOrganized.Add_CheckedChanged({ $Status.Text = '설정을 바꿨어요. 스캔 시작을 다시 눌러주세요.' })
+$IncludeOrganized.Add_CheckedChanged({
+    Clear-Preview
+    $BtnRun.Enabled = $false
+    $BtnRun.Text = '선택 파일 이동'
+    $Summary.Text = '범위가 바뀌었습니다. 다시 스캔하세요.'
+    $Status.Text = '이전 미리보기를 지웠습니다.'
+})
 
 $BtnOpen.Add_Click({
     if (Test-Path -LiteralPath $script:Downloads) { Start-Process explorer.exe $script:Downloads }
 })
 
 $BtnRun.Add_Click({
-    $targets = @($script:Plan | Where-Object {
-        $IncludeUnknown.Checked -or ($_.Dest -notmatch '모델미상')
-    })
+    $targets = @($List.CheckedItems | ForEach-Object { $_.Tag })
     if ($targets.Count -eq 0) {
         [void][System.Windows.Forms.MessageBox]::Show('이동할 파일이 없어요.', '다운로드 정리')
         return
     }
+    $reviewCount = @($targets | Where-Object { $_.Unknown }).Count
     $msg = "파일 $($targets.Count)개를 미리보기 분류대로 이동할까요?`r`n삭제는 하지 않고, 같은 이름이 있으면 (1)을 붙여요."
+    if ($reviewCount) { $msg += "`r`n검토가 필요한 파일 $($reviewCount)개가 포함되어 있습니다." }
     $answer = [System.Windows.Forms.MessageBox]::Show($msg, '정리 실행', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
 
+    Set-Busy $true
+    try { Move-Plan $targets } finally { Set-Busy $false }
+    Invoke-Scan
+    $Status.Text = $script:MoveStatus
+    [void][System.Windows.Forms.MessageBox]::Show($script:MoveStatus, '다운로드 정리')
+})
+
+function Move-Plan($targets) {
     $logDir = Join-Path $script:Downloads '00_정리로그'
-    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-    $logPath = Join-Path $logDir ("정리내역-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    $log = @(); $moved = 0; $failed = 0; $i = 0
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $logPath = Join-Path $logDir ("정리내역-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+    $log = [Collections.Generic.List[object]]::new(); $moved = 0; $failed = 0; $i = 0
     $Progress.Maximum = $targets.Count
 
     foreach ($t in $targets) {
         $i++; $Progress.Value = $i
-        $destDir = Join-Path $script:Downloads $t.Dest
-        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        $destDir = [IO.Path]::GetFullPath((Join-Path $script:Downloads $t.Dest))
+        if ($destDir -ne $script:Downloads -and !$destDir.StartsWith(($script:Downloads + '\'),[StringComparison]::OrdinalIgnoreCase)) {
+            $failed++
+            continue
+        }
+        try {
+            $now = Get-Item -LiteralPath $t.File.FullName -ErrorAction Stop
+            if ($now.PSIsContainer -or $now.Length -ne $t.File.Length -or $now.LastWriteTimeUtc -ne $t.File.LastWriteTimeUtc) {
+                $failed++
+                continue
+            }
+            [void][IO.Directory]::CreateDirectory($destDir)
+        } catch { $failed++; continue }
         $dest = Join-Path $destDir $t.File.Name
         $n = 1
         while (Test-Path -LiteralPath $dest) {
@@ -801,13 +1099,13 @@ $BtnRun.Add_Click({
             $n++
         }
         try {
-            Move-Item -LiteralPath $t.File.FullName -Destination $dest
-            $log += [PSCustomObject]@{ 원래위치 = $t.File.FullName; 이동위치 = $dest; 분류 = $t.Dest }
+            Move-Item -LiteralPath $t.File.FullName -Destination $dest -ErrorAction Stop
+            $log.Add([PSCustomObject]@{ 원래위치 = $t.File.FullName; 이동위치 = $dest; 분류 = $t.Dest })
             $moved++
         } catch { $failed++ }
         [System.Windows.Forms.Application]::DoEvents()
     }
-    $log | Export-Csv -LiteralPath $logPath -NoTypeInformation -Encoding UTF8
+    if ($log.Count) { $log | Export-Csv -LiteralPath $logPath -NoTypeInformation -Encoding UTF8 }
     # 재정리로 비게 된 원래 폴더만 정리 (대상 폴더 자체와 로그 폴더는 제외)
     $sourceDirs = @($log | ForEach-Object { Split-Path $_.원래위치 -Parent } | Select-Object -Unique)
     foreach ($dir in ($sourceDirs | Sort-Object { $_.Length } -Descending)) {
@@ -820,10 +1118,8 @@ $BtnRun.Add_Click({
             $currentDir = Split-Path $currentDir -Parent
         }
     }
-    Invoke-Scan
-    $Status.Text = "완료: $moved개 이동, $failed개 실패 · 내역은 00_정리로그에 저장했어요."
-    [void][System.Windows.Forms.MessageBox]::Show("완료했어요. $moved개 이동, $failed개 실패.", '다운로드 정리')
-})
+    $script:MoveStatus = "$($moved)개 이동, $($failed)개 실패"
+}
 
 $BtnUndo.Add_Click({
     $logDir = Join-Path $script:Downloads '00_정리로그'
@@ -837,73 +1133,32 @@ $BtnUndo.Add_Click({
     $msg = "마지막 정리($($latest.Name))의 파일 $($rows.Count)개를 원래 자리로 되돌릴까요?"
     $answer = [System.Windows.Forms.MessageBox]::Show($msg, '되돌리기', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
+    $result = Restore-Plan $rows
+    Invoke-Scan
+    $Status.Text = $result
+})
+
+function Restore-Plan($rows) {
     $back = 0; $skip = 0
     foreach ($row in $rows) {
-        if ((Test-Path -LiteralPath $row.이동위치) -and -not (Test-Path -LiteralPath $row.원래위치)) {
-            try { Move-Item -LiteralPath $row.이동위치 -Destination $row.원래위치; $back++ }
+        $prefix = $script:Downloads + '\'
+        if (![IO.Path]::GetFullPath($row.원래위치).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or
+            ![IO.Path]::GetFullPath($row.이동위치).StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $skip++
+            continue
+        }
+        if ((Test-Path -LiteralPath $row.이동위치 -PathType Leaf) -and -not (Test-Path -LiteralPath $row.원래위치)) {
+            try {
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $row.원래위치))
+                Move-Item -LiteralPath $row.이동위치 -Destination $row.원래위치 -ErrorAction Stop
+                $back++
+            }
             catch { $skip++ }
         } else { $skip++ }
     }
-    Invoke-Scan
-    $Status.Text = "되돌리기 완료: $back개 복귀, $skip개 건너뜀."
-})
-
-$List.Add_DoubleClick({
-    if ($List.SelectedItems.Count -gt 0) {
-        $folder = Join-Path $script:Downloads $List.SelectedItems[0].Text
-        if (Test-Path -LiteralPath $folder) { Start-Process explorer.exe $folder }
-    }
-})
-
-
-# ---------- 다크 테마 보정 ----------
-# 라벨/체크박스는 기본 배경이 흰색이라 투명으로, 버튼은 시각 스타일 배경을 끈다
-foreach ($control in $Form.Controls) {
-    if ($control -is [System.Windows.Forms.Label] -or $control -is [System.Windows.Forms.CheckBox]) {
-        $control.BackColor = [System.Drawing.Color]::Transparent
-    }
-    if ($control -is [System.Windows.Forms.Button]) {
-        $control.UseVisualStyleBackColor = $false
-    }
+    return "되돌리기 완료 · $($back)개 복귀, $($skip)개 건너뜀"
 }
-$Title.ForeColor = [System.Drawing.Color]::White
-$Summary.ForeColor = [System.Drawing.Color]::White
-$IncludeUnknown.ForeColor = [System.Drawing.Color]::White
-$IncludeOrganized.ForeColor = [System.Drawing.Color]::White
-
-# 목록 머리글/행도 어두운 배경에 흰 글씨로 직접 그린다
-$List.OwnerDraw = $true
-$List.Add_DrawColumnHeader({
-    $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(55, 65, 81))
-    $_.Graphics.FillRectangle($brush, $_.Bounds)
-    $brush.Dispose()
-    $flags = [System.Windows.Forms.TextFormatFlags]::Left -bor
-             [System.Windows.Forms.TextFormatFlags]::VerticalCenter
-    $rect = $_.Bounds
-    $rect.X += 6
-    [System.Windows.Forms.TextRenderer]::DrawText(
-        $_.Graphics, $_.Header.Text, $List.Font, $rect,
-        [System.Drawing.Color]::White, $flags)
-})
-$List.Add_DrawItem({ })
-$List.Add_DrawSubItem({
-    if ($_.Item.Selected) {
-        $back = [System.Drawing.Color]::FromArgb(79, 70, 229)
-    } else {
-        $back = [System.Drawing.Color]::FromArgb(31, 41, 55)
-    }
-    $brush = New-Object System.Drawing.SolidBrush($back)
-    $_.Graphics.FillRectangle($brush, $_.Bounds)
-    $brush.Dispose()
-    $flags = [System.Windows.Forms.TextFormatFlags]::Left -bor
-             [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor
-             [System.Windows.Forms.TextFormatFlags]::EndEllipsis
-    $rect = $_.Bounds
-    $rect.X += 6
-    [System.Windows.Forms.TextRenderer]::DrawText(
-        $_.Graphics, $_.SubItem.Text, $List.Font, $rect,
-        $_.Item.ForeColor, $flags)
-})
 
 $BtnRun.Enabled = $false
-[void]$Form.ShowDialog()
+Update-Actions
+if (!$NoShow) { [void]$Form.ShowDialog() }
