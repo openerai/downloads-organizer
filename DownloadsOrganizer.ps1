@@ -702,7 +702,7 @@ function New-JournalFont($Size, $Weight='Medium') {
 }
 
 $Form = [Windows.Forms.Form]::new()
-$script:Version = '1.2.0'
+$script:Version = '1.2.1'
 $Form.Add_HandleCreated({
     $dark = 1
     [void][JournalUI.PaintKit]::DwmSetWindowAttribute($Form.Handle,20,[ref]$dark,4)
