@@ -659,7 +659,7 @@ function Assert-Profile($Profile) {
     $i=0
     foreach ($rule in $Profile.Rules) {
         $i++
-        if ($rule.Kind -isnot [string] -or $rule.Kind -notin 'keep','contains','extension' -or $rule.Value -isnot [string] -or
+        if ($rule.Kind -isnot [string] -or $rule.Kind -notin 'keep','contains','extension','prefix' -or $rule.Value -isnot [string] -or
             [string]::IsNullOrWhiteSpace($rule.Value) -or $rule.Value -ne $rule.Value.Trim() -or
             $rule.Value -match '[\\/:*?"<>|\x00-\x1f]') {
             throw "$i 번째 규칙의 조건을 확인하세요. 와일드카드 없이 실제 글자를 입력하세요."
@@ -724,10 +724,22 @@ function Test-DateFolder($Name) {
 function Test-ProjectFolder([string]$Folder) {
     foreach ($marker in @('SKILL.md','.git','.hg','.svn','package.json','pyproject.toml','Cargo.toml','go.mod',
             'DownloadsOrganizer.ps1','project.godot','metadata.json','.refs','.thumbs',
-            'job.json','media_manifest.json','download_summary.csv','.organizer-ignore')) {
+            'job.json','media_manifest.json','download_summary.csv','.organizer-ignore',
+            '.idea','.venv','node_modules','tsconfig.json','pnpm-workspace.yaml','composer.json','Gemfile',
+            'pom.xml','gradlew','build.gradle','build.gradle.kts','CMakeLists.txt','pubspec.yaml','Package.swift',
+            'Pipfile','uv.lock','poetry.lock','environment.yml','renv.lock','project.pbxproj',
+            'settings.gradle','mix.exs')) {
         $child = [IO.Path]::Combine($Folder,$marker)
         if ([IO.File]::Exists($child) -or [IO.Directory]::Exists($child)) { return $true }
     }
+    # Only inspect direct markers. A loose script or a folder named Assets alone is insufficient.
+    if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'Assets')) -and
+        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'ProjectSettings'))) { return $true }
+    if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'src')) -and
+        ([IO.File]::Exists([IO.Path]::Combine($Folder,'requirements.txt')) -or
+         [IO.File]::Exists([IO.Path]::Combine($Folder,'Makefile')))) { return $true }
+    if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'ComfyUI')) -and
+        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'python_embeded'))) { return $true }
     return $false
 }
 
@@ -737,6 +749,7 @@ function Get-RootBlock {
     }
     $dir = [IO.DirectoryInfo]::new($script:Downloads)
     while ($dir -and $dir.Parent) {
+        if ($dir.FullName -eq $env:USERPROFILE -and $dir.FullName -ne $script:Downloads) { break }
         if (Test-DateFolder $dir.Name) { return '날짜별 작업 폴더는 원래 구조를 유지합니다.' }
         if ($dir.Name -match '^(00_정리로그|\.git|\.refs|\.thumbs)$|(_files|\.files|_파일)$' -or (Test-ProjectFolder $dir.FullName)) {
             return '프로젝트, 스킬 또는 연결된 자료 폴더는 원래 구조를 유지합니다.'
@@ -794,11 +807,19 @@ function Test-RouteFolder($Relative, $Mode) {
 }
 
 function Get-UserRoute($File, $Profile) {
+    # A saved exception must survive adding a broader rule from the preview.
     foreach ($rule in $Profile.Rules) {
-        if ($rule.Kind -eq 'extension') {
+        if ($rule.Kind -eq 'keep' -and $File.Name.IndexOf($rule.Value,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return @{ Keep = $true }
+        }
+    }
+    foreach ($rule in $Profile.Rules) {
+        if ($rule.Kind -eq 'keep') { continue }
+        if ($rule.Kind -eq 'prefix') {
+            if (!$File.Name.StartsWith($rule.Value,[StringComparison]::OrdinalIgnoreCase)) { continue }
+        } elseif ($rule.Kind -eq 'extension') {
             if ($File.Extension -ne ('.'+$rule.Value.TrimStart('.'))) { continue }
         } elseif ($File.Name.IndexOf($rule.Value,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        if ($rule.Kind -eq 'keep') { return @{ Keep = $true } }
         return @{ Dest = $rule.Dest.Replace('/','\'); Basis = "내 규칙 · $($rule.Value)" }
     }
     if ($Profile.Mode -eq 'month') {
@@ -818,9 +839,10 @@ function Get-UserRoute($File, $Profile) {
 }
 
 function Test-AllowedSource($Entry) {
+    $routeMode = if ($Entry.Basis -eq '수정 월') { $script:Profile.Mode } else { 'manual' }
     if ($Entry.Root -ne $script:Downloads -or (Get-RootBlock) -or !(Test-SafePath $Entry.File.FullName) -or
         [IO.Path]::GetDirectoryName($Entry.File.FullName) -ne $script:Downloads -or
-        !(Test-RouteFolder $Entry.Dest $script:Profile.Mode)) { return $false }
+        !(Test-RouteFolder $Entry.Dest $routeMode)) { return $false }
     if ($Entry.IsFolder) {
         return $IncludeSkills.Checked -and $Entry.Dest -eq '06_스킬-지침' -and (Test-SkillBundle $Entry.File)
     }
@@ -829,6 +851,283 @@ function Test-AllowedSource($Entry) {
     return !$rule.Keep
 }
 
+
+function Get-ProfileTemplates {
+    function New-TemplateRule($Kind, $Value, $Dest = '') {
+        [pscustomobject]@{ Kind = $Kind; Value = $Value; Dest = $Dest }
+    }
+    [pscustomobject]@{
+        Name = 'AI 크리에이터'
+        Description = '프롬프트와 모델 파일을 따로 모으고, 미디어는 AI 모델별로 나눕니다.'
+        Profile = [pscustomobject]@{ Mode = 'model'; Rules = @(
+            New-TemplateRule keep '작업중'
+            New-TemplateRule prefix '프롬프트_' '05_AI모델-워크플로\프롬프트'
+            New-TemplateRule prefix 'prompt_' '05_AI모델-워크플로\프롬프트'
+            foreach ($ext in 'safetensors','ckpt','gguf','onnx') {
+                New-TemplateRule extension $ext '05_AI모델-워크플로\모델'
+            }
+        ) }
+    }
+    [pscustomobject]@{
+        Name = '사무직'
+        Description = '영수증과 계약서 등은 용도별로, 나머지 문서는 형식별로 모읍니다.'
+        Profile = [pscustomobject]@{ Mode = 'type'; Rules = @(
+            New-TemplateRule keep '보관'
+            New-TemplateRule contains '영수증' '경비\영수증'
+            New-TemplateRule contains '세금계산서' '경비\세금계산서'
+            New-TemplateRule contains '계약서' '업무\계약서'
+            New-TemplateRule contains '회의록' '업무\회의록'
+            New-TemplateRule extension 'xlsx' '업무\스프레드시트'
+            New-TemplateRule extension 'pptx' '업무\발표 자료'
+            New-TemplateRule extension 'pdf' '업무\PDF'
+        ) }
+    }
+    [pscustomobject]@{
+        Name = '사진작가'
+        Description = 'RAW 원본과 XMP를 함께 모으고, 편집 파일은 따로 나눕니다.'
+        Profile = [pscustomobject]@{ Mode = 'type'; Rules = @(
+            foreach ($ext in 'raw','cr2','cr3','nef','arw','dng','orf','raf','rw2','xmp') {
+                New-TemplateRule extension $ext '사진\원본'
+            }
+            foreach ($ext in 'psd','psb','tif','tiff') {
+                New-TemplateRule extension $ext '사진\편집본'
+            }
+        ) }
+    }
+    [pscustomobject]@{
+        Name = '개발자'
+        Description = '환경 설정은 남겨 두고, 노트북과 데이터 파일을 구분합니다.'
+        Profile = [pscustomobject]@{ Mode = 'type'; Rules = @(
+            New-TemplateRule keep '.env'
+            New-TemplateRule keep 'requirements.txt'
+            New-TemplateRule keep 'package-lock.json'
+            New-TemplateRule extension 'ipynb' '개발\노트북'
+            foreach ($ext in 'csv','tsv','parquet','jsonl') {
+                New-TemplateRule extension $ext '개발\데이터'
+            }
+            New-TemplateRule extension 'sql' '개발\SQL'
+        ) }
+    }
+    [pscustomobject]@{
+        Name = '학생'
+        Description = '과제와 강의 자료, 논문을 먼저 구분한 뒤 나머지 PDF를 모읍니다.'
+        Profile = [pscustomobject]@{ Mode = 'type'; Rules = @(
+            New-TemplateRule keep '작성중'
+            New-TemplateRule prefix '과제_' '학습\과제'
+            New-TemplateRule contains '강의' '학습\강의 자료'
+            New-TemplateRule contains '논문' '학습\논문'
+            New-TemplateRule extension 'pdf' '학습\읽을 자료'
+        ) }
+    }
+}
+
+function Export-RuleProfile($Profile, [string]$Path) {
+    Assert-Profile $Profile
+    if ($Profile.Rules.Count -gt 200) { throw '한 번에 공유할 수 있는 규칙은 최대 200개입니다.' }
+    # 선택한 폴더 경로, 이동 기록, 기타 설정은 내보내지 않는다.
+    $document = [pscustomobject]@{
+        Schema = 'downloads-organizer.rules'
+        Version = 1
+        Mode = $Profile.Mode.ToLowerInvariant()
+        Rules = @(foreach ($rule in $Profile.Rules) {
+            $dest = if ($rule.Kind -eq 'keep') { '' } else { $rule.Dest }
+            [pscustomobject]@{ Kind = $rule.Kind.ToLowerInvariant(); Value = $rule.Value; Dest = $dest }
+        })
+    }
+    $json = ConvertTo-Json -InputObject $document -Depth 5 -ErrorAction Stop
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    if ($utf8.GetByteCount($json) -gt 256KB) { throw '규칙 파일은 256KB 이하여야 합니다.' }
+    [IO.File]::WriteAllText($Path, $json, $utf8)
+}
+
+function Import-RuleProfile([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        if ($stream.Length -gt 256KB) { throw '규칙 파일은 256KB 이하여야 합니다.' }
+        $utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $reader = [IO.StreamReader]::new($stream, $utf8, $false)
+        try {
+            $json = $reader.ReadToEnd().TrimStart([char]0xFEFF).TrimStart()
+            if (!$json.StartsWith('{')) { throw 'JSON 객체가 필요합니다.' }
+            $document = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+        } catch { throw '올바른 UTF-8 JSON 규칙 파일을 선택하세요.' }
+        finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+    if ($document -isnot [pscustomobject] -or
+        @($document.PSObject.Properties.Name | Where-Object { $_ -cnotin 'Schema','Version','Mode','Rules' }).Count -or
+        $document.Schema -isnot [string] -or $document.Schema -cne 'downloads-organizer.rules' -or
+        ($document.Version -isnot [int] -and $document.Version -isnot [long]) -or $document.Version -ne 1 -or
+        $document.Rules -isnot [array] -or $document.Rules.Count -gt 200) {
+        throw '호환되는 규칙 파일이 아닙니다. 버전 1, 최대 200개의 규칙을 지원합니다.'
+    }
+    Assert-Profile $document
+    $rules = @(foreach ($rule in $document.Rules) {
+        if ($rule -isnot [pscustomobject] -or
+            @($rule.PSObject.Properties.Name | Where-Object { $_ -cnotin 'Kind','Value','Dest' }).Count -or
+            $rule.Dest -isnot [string] -or ($rule.Kind -eq 'keep' -and $rule.Dest.Length)) {
+            throw '규칙에 허용되지 않는 항목이 있습니다.'
+        }
+        [pscustomobject]@{ Kind = $rule.Kind.ToLowerInvariant(); Value = $rule.Value; Dest = $rule.Dest }
+    })
+    return [pscustomobject]@{ Mode = $document.Mode.ToLowerInvariant(); Rules = $rules }
+}
+
+# 추천은 사용자가 요청할 때만 계산한다. 파일 내용은 읽지 않고 프로필도 바꾸지 않는다.
+function Get-CorrectionPrefix($File) {
+    $name = if ($File -is [string]) { [IO.Path]::GetFileName($File) } else { $File.Name }
+    $stem = [IO.Path]::GetFileNameWithoutExtension($name)
+    if ($stem -notmatch '^(\p{L}{2,32})([-_])(?=.+)') { return '' }
+    $word = $Matches[1]
+    $tag = $word + $Matches[2]
+    if (($word.Length -lt 3 -and $word -match '^[a-z]+$') -or $word -match '^[a-f]{8,}$' -or
+        $word -match '^(img|image[s]?|pic[s]?|photo[s]?|vid|video|audio|mov|dsc\w?|pxl|file[s]?|doc[us]?|document|untitled|screenshot|screen|capture|export|final|copy|new|download[s]?|temp|test|scan|data|output|사진|동영상|영상|파일|이미지|스크린샷|캡처|문서|제목|다운로드|최종|복사본|테스트)$') { return '' }
+    return $tag
+}
+
+function Get-CorrectionPath($Folder) {
+    return [IO.Path]::ChangeExtension((Get-ProfilePath $Folder),'hints.json')
+}
+
+# 파일별 중복 확인은 앱을 닫을 때까지만 유지한다. 디스크에는 조건, 상대 목적지, 횟수만 남긴다.
+$script:CorrectionSeen = @{}
+function Clear-CorrectionHints($Folder) {
+    $path = Get-CorrectionPath $Folder
+    if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+    $script:CorrectionSeen.Remove($path)
+}
+
+function Read-CorrectionHints($Path) {
+    if (![IO.File]::Exists($Path)) { return }
+    try {
+        if ([IO.FileInfo]::new($Path).Length -gt 2MB) { throw 'size' }
+        $rows = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($row in $rows) {
+            if ($row.Kind -isnot [string] -or $row.Kind -ne 'prefix' -or
+                $row.Value -isnot [string] -or !$row.Value -or $row.Dest -isnot [string] -or
+                !(Test-RelativeFolder $row.Dest) -or ($row.Count -isnot [int] -and $row.Count -isnot [long]) -or
+                $row.Count -lt 1 -or $row.Count -gt 10000000) { throw 'schema' }
+            if ((Get-CorrectionPrefix ($row.Value+'1.txt')) -ne $row.Value) { throw 'prefix' }
+            [pscustomobject]@{ Kind=$row.Kind; Value=$row.Value; Dest=$row.Dest.Replace('/','\'); Count=[int]$row.Count }
+        }
+    } catch { throw '수정 기록을 읽지 못했습니다. 이 폴더의 수정 기록을 초기화한 후 다시 시도하세요.' }
+}
+
+function Test-HintDestination($Folder, $Dest) {
+    if (!(Test-RelativeFolder $Dest)) { return $false }
+    $path = $Folder
+    foreach ($part in $Dest -split '[\\/]') {
+        $path = [IO.Path]::Combine($path,$part)
+        if ($part -match '^\.|(_files|\.files|_파일)$' -or (Test-DateFolder $part) -or
+            !(Test-SafePath $path) -or [IO.File]::Exists($path)) { return $false }
+        if ([IO.Directory]::Exists($path) -and
+            (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]'Hidden,System,ReparsePoint') -or
+            (Test-ProjectFolder $path))) { return $false }
+    }
+    return $true
+}
+
+function Save-CorrectionHint($Folder, $File, [string]$Dest) {
+    if ($Folder -ne $script:Downloads -or (Get-RootBlock) -or !(Test-HintDestination $Folder $Dest)) { return }
+    $name = if ($File -is [string]) { [IO.Path]::GetFileName($File) } else { $File.Name }
+    if (!$name -or $File -is [IO.DirectoryInfo] -or ($File -is [IO.FileInfo] -and !(Test-LooseFile $File))) { return }
+    $kind = 'prefix'
+    $value = Get-CorrectionPrefix $name
+    if (!$value) { return }
+    $path = Get-CorrectionPath $Folder
+    if (!$script:CorrectionSeen.ContainsKey($path)) { $script:CorrectionSeen[$path] = @{} }
+    $seen = $script:CorrectionSeen[$path]
+    $Dest = $Dest.Replace('/','\')
+    if ($seen[$name] -eq $Dest) { return }
+    $rows = @(Read-CorrectionHints $path)
+    $found = $false
+    foreach ($row in $rows) {
+        if ($row.Kind -ne $kind -or $row.Value -ne $value) { continue }
+        if ($row.Dest -eq $seen[$name]) { $row.Count-- }
+        if ($row.Dest -eq $Dest) { $row.Count++; $found = $true }
+    }
+    $rows = @($rows | Where-Object { $_.Count -gt 0 })
+    if (!$found) { $rows += [pscustomobject]@{ Kind=$kind; Value=$value; Dest=$Dest; Count=1 } }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $temp = "$path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllText($temp,(ConvertTo-Json -InputObject $rows -Depth 3),[Text.Encoding]::UTF8)
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp,$path,[System.Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temp,$path) }
+        $seen[$name] = $Dest
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+# 바로 아래 폴더의 파일 이름만 집계한다. 일부만 보면 잘못된 추천이 생겨 한도 초과 시 전체 추론을 생략한다.
+function Get-FolderEvidence($Folder,$Diagnostics) {
+    $patterns = @{}
+    $folders = $entries = 0
+    try {
+        foreach ($dir in [IO.DirectoryInfo]::new($Folder).EnumerateFileSystemInfos()) {
+            if (++$entries -gt 5000) { $Diagnostics.Skipped = '확인할 항목이 5,000개를 넘었습니다.'; return }
+            if ($dir -isnot [IO.DirectoryInfo]) { continue }
+            if (++$folders -gt 80) { $Diagnostics.Skipped = '하위 폴더가 80개를 넘었습니다.'; return }
+            if (!(Test-HintDestination $Folder $dir.Name)) { continue }
+            foreach ($child in $dir.EnumerateFileSystemInfos()) {
+                if (++$entries -gt 5000) { $Diagnostics.Skipped = '확인할 항목이 5,000개를 넘었습니다.'; return }
+                if ($child -isnot [IO.FileInfo] -or $child.Name.StartsWith('.') -or !(Test-LooseFile $child)) { continue }
+                $prefix = Get-CorrectionPrefix $child
+                $extension = $child.Extension.TrimStart('.').ToLowerInvariant()
+                foreach ($kind in 'prefix','extension') {
+                    $value = if ($kind -eq 'prefix') { $prefix } else { $extension }
+                    if (!$value -or ($kind -eq 'extension' -and $value -notmatch '^[a-z][a-z0-9]{0,15}$')) { continue }
+                    $key = "$kind|$value"
+                    if (!$patterns.ContainsKey($key)) {
+                        $patterns[$key] = [pscustomobject]@{ Kind=$kind; Value=$value; Dest=$dir.Name; Count=0; Common=$prefix }
+                    }
+                    $row = $patterns[$key]
+                    if ($row.Dest -ne $dir.Name) { $row.Dest = '' }
+                    if ($prefix -ne $row.Common) { $row.Common = '' }
+                    $row.Count++
+                }
+            }
+        }
+    } catch { $Diagnostics.Skipped = '일부 폴더에 접근할 수 없습니다.'; return }
+    return $patterns
+}
+
+function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
+    if ($Folder -ne $script:Downloads -or (Get-RootBlock)) { return }
+    $patterns = Get-FolderEvidence $Folder $Diagnostics
+    if (!$patterns) { $patterns = @{} }
+    $hints = @{}
+    foreach ($row in (Read-CorrectionHints (Get-CorrectionPath $Folder))) {
+        $key = "$($row.Kind)|$($row.Value)"
+        if ($hints.ContainsKey($key) -or ($patterns.ContainsKey($key) -and $patterns[$key].Dest -ne $row.Dest)) {
+            $row.Dest = ''
+        }
+        $hints[$key] = $row
+    }
+    $suggestions = foreach ($row in (@($hints.Values) + @($patterns.Values))) {
+        if (!$row.Dest) { continue }
+        $key = "$($row.Kind)|$($row.Value)"
+        $manual = $hints[$key] -eq $row
+        if ($manual) {
+            if ($row.Count -lt 2) { continue }
+            $reason = "직접 수정 $($row.Count)회"
+        } else {
+            if ($row.Count -lt 3 -or ($row.Kind -eq 'extension' -and $row.Common)) { continue }
+            if ($hints.ContainsKey($key) -and ($hints[$key].Count -ge 2 -or $hints[$key].Dest -ne $row.Dest)) { continue }
+            $reason = "기존 폴더에서 $($row.Count)개 일치"
+        }
+        $covered = $false
+        foreach ($rule in $Profile.Rules) {
+            if (($row.Kind -eq 'extension' -and $rule.Kind -eq 'extension' -and $rule.Value.TrimStart('.') -eq $row.Value) -or
+                ($row.Kind -eq 'prefix' -and $rule.Kind -eq 'prefix' -and $row.Value.StartsWith($rule.Value,[StringComparison]::OrdinalIgnoreCase)) -or
+                ($rule.Kind -in 'keep','contains' -and $row.Value.IndexOf($rule.Value,[StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                $covered = $true; break
+            }
+        }
+        if ($covered -or !(Test-HintDestination $Folder $row.Dest)) { continue }
+        [pscustomobject]@{ Kind=$row.Kind; Value=$row.Value; Dest=$row.Dest; Reason=$reason; Count=$row.Count }
+    }
+    $suggestions | Sort-Object @{Expression={ $_.Reason -like '직접*' };Descending=$true},
+        @{Expression={ $_.Kind -eq 'prefix' };Descending=$true},@{Expression='Count';Descending=$true},Value | Select-Object -First 12
+}
 
 if ($LibraryOnly) { return }
 
@@ -974,7 +1273,7 @@ function New-JournalFont($Size, $Weight='Medium') {
 }
 
 $Form = [Windows.Forms.Form]::new()
-$script:Version = '1.3.0'
+$script:Version = '1.4.0'
 $Form.Add_HandleCreated({
     $dark = 1
     [void][JournalUI.PaintKit]::DwmSetWindowAttribute($Form.Handle,20,[ref]$dark,4)
@@ -989,7 +1288,7 @@ $Form.Font = New-JournalFont 15
 $soft = [JournalUI.PaintKit]::Soft
 $accent = [JournalUI.PaintKit]::Lavender
 $buttonFont = New-JournalFont 15 SemiBold
-function New-Caption($Text,$X,$Y,$Width,$Height,$Font,$Color,$Anchor='Top,Left') {
+function New-Caption($Text,$X,$Y,$Width,$Height,$Font,$Color,$Anchor='Top,Left',$Parent=$Form) {
     $label = [Windows.Forms.Label]::new()
     $label.SetBounds($X,$Y,$Width,$Height)
     $label.Font = $Font
@@ -999,17 +1298,17 @@ function New-Caption($Text,$X,$Y,$Width,$Height,$Font,$Color,$Anchor='Top,Left')
     $label.AutoEllipsis = $true
     $label.UseMnemonic = $false
     $label.Anchor = $Anchor
-    $Form.Controls.Add($label)
+    $Parent.Controls.Add($label)
     return $label
 }
-function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false) {
+function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false,$Parent=$Form) {
     $button = [JournalUI.Pill]::new()
     $button.Text = $Text
     $button.Font = $buttonFont
     $button.Quiet = $Quiet
     $button.SetBounds($X,$Y,$Width,$Height)
     $button.Anchor = $Anchor
-    $Form.Controls.Add($button)
+    $Parent.Controls.Add($button)
     return $button
 }
 $Title = New-Caption '다운로드 정리' 28 20 230 44 (New-JournalFont 32 Bold) $Form.ForeColor
@@ -1023,12 +1322,15 @@ $PathLabel.Padding = [Windows.Forms.Padding]::new(16,0,12,0)
 $BtnDefaultFolder = New-Action '다운로드로 초기화' 804 104 152 48 'Top,Right' $true
 $BtnFolder = New-Action '폴더 선택' 960 104 132 48
 
-$Summary = New-Caption '이동 미리보기' 30 166 770 40 (New-JournalFont 17 SemiBold) $Form.ForeColor 'Top,Left,Right'
+$Summary = New-Caption '이동 미리보기' 30 166 700 40 (New-JournalFont 17 SemiBold) $Form.ForeColor 'Top,Left,Right'
+$BtnChange = New-Action '위치 변경' 750 166 122 40
+$BtnChange.AccessibleDescription = '미리보기에서 파일 하나를 선택하고 F2를 눌러도 됩니다.'
 $BtnAll = New-Action '추천 선택' 878 166 104 40 'Top,Right' $true
 $BtnNone = New-Action '선택 해제' 984 166 108 40 'Top,Right' $true
 $List = [JournalUI.Files]::new()
 $List.View = 'Details'
 $List.FullRowSelect = $true
+$List.MultiSelect = $false
 $List.SetBounds(32,252,1056,350)
 $List.Anchor = 'Top,Bottom,Left,Right'
 $List.BackColor = [JournalUI.PaintKit]::Panel
@@ -1090,6 +1392,7 @@ function Update-Actions {
     $BtnScan.Primary = !$BtnRun.Enabled
     $BtnScan.Text = if ($ready) { '다시 스캔' } else { '스캔 시작' }
     $BtnAll.Enabled = $BtnNone.Enabled = $ready
+    $BtnChange.Enabled = $ready -and $List.SelectedItems.Count -eq 1 -and !$List.SelectedItems[0].Tag.IsFolder
     $List.Visible = $ready -or $script:Busy
     $Empty.Visible = !$ready -and !$script:Busy
 }
@@ -1118,6 +1421,7 @@ function Set-Checks($Checked) {
     }
 }
 
+$List.Add_SelectedIndexChanged({ Update-Actions })
 $List.Add_ItemChecked({ if (!$script:Batch) { Update-Selection; $List.Invalidate() } })
 $BtnAll.Add_Click({ Set-Checks $true })
 $BtnNone.Add_Click({ Set-Checks $false })
@@ -1141,12 +1445,309 @@ function Clear-Preview {
     Update-Actions
 }
 
+function Show-OverrideDialog($Entry) {
+    if ($Entry.IsFolder) { return }
+    $file = $Entry.File
+    $prefix = Get-CorrectionPrefix $file
+    $dialog = [Windows.Forms.Form]::new()
+    $dialog.Text = '이동 위치 변경'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.ClientSize = [Drawing.Size]::new(644,454)
+    $dialog.MaximizeBox = $dialog.MinimizeBox = $dialog.ShowInTaskbar = $false
+    $dialog.Font = $Form.Font
+    $dialog.BackColor = [JournalUI.PaintKit]::Bg
+    $dialog.ForeColor = $ink = [JournalUI.PaintKit]::Ink
+    $dialog.Add_HandleCreated({
+        $dark = 1
+        [void][JournalUI.PaintKit]::DwmSetWindowAttribute($dialog.Handle,20,[ref]$dark,4)
+    })
+    function New-OverrideField($Name,$X,$Y,$Width) {
+        $field = [Windows.Forms.TextBox]::new()
+        $field.SetBounds($X,$Y,$Width,28)
+        $field.BorderStyle = 'FixedSingle'
+        $field.BackColor = [JournalUI.PaintKit]::Panel
+        $field.ForeColor = $ink
+        $field.AccessibleName = $Name
+        $dialog.Controls.Add($field)
+        return $field
+    }
+    $heading = New-JournalFont 24 Bold
+    [void](New-Caption '이동 위치 변경' 24 18 596 32 $heading $ink -Parent $dialog)
+    [void](New-Caption $file.Name 24 52 596 26 $buttonFont $accent -Parent $dialog)
+    [void](New-Caption '이동할 폴더' 24 94 100 26 $buttonFont $ink -Parent $dialog)
+    [void](New-Caption $script:Downloads 128 94 492 26 $dialog.Font $soft -Parent $dialog)
+    $target = New-OverrideField '이동할 하위 폴더' 26 132 472
+    $target.Text = $Entry.Dest
+    $browse = New-Action '폴더 선택' 506 122 116 42 -Parent $dialog
+    $browse.Add_Click({
+        $picker = [Windows.Forms.FolderBrowserDialog]::new()
+        try {
+            $picker.Description = '정리할 폴더 안에서 이동할 하위 폴더를 선택하세요.'
+            $picker.ShowNewFolderButton = $false
+            $picker.SelectedPath = $script:Downloads
+            if ($picker.ShowDialog($dialog) -ne 'OK') { return }
+            $root = $script:Downloads.TrimEnd('\') + '\'
+            $selected = [IO.Path]::GetFullPath($picker.SelectedPath).TrimEnd('\')
+            if (!$selected.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) {
+                throw '정리할 폴더 안의 하위 폴더를 선택하세요.'
+            }
+            $target.Text = $selected.Substring($root.Length)
+        } catch {
+            [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'폴더 확인','OK','Warning')
+        } finally { $picker.Dispose() }
+    })
+    [void](New-Caption '새 폴더는 경로를 직접 입력하세요. 예시   업무\영수증' 24 162 596 26 $dialog.Font $soft -Parent $dialog)
+
+    [void](New-Caption '적용 범위' 24 207 116 30 $buttonFont $ink -Parent $dialog)
+    $once = New-Action '이번만 적용' 140 200 152 42 -Parent $dialog
+    $always = New-Action '규칙으로 저장' 296 200 152 42 -Parent $dialog
+    $hint = New-Caption '' 24 248 596 26 $dialog.Font $soft -Parent $dialog
+    $remember = [JournalUI.Option]::new()
+    $remember.SetBounds(26,284,592,30)
+    $remember.Font = $buttonFont
+    $remember.Text = '다음 추천을 위해 이 패턴 기록'
+    $dialog.Controls.Add($remember)
+    $history = New-Caption '' 24 318 596 48 $dialog.Font $soft -Parent $dialog
+    $history.Text = if ($prefix) {
+        "이 PC에 이동 위치와 횟수, 아래 파일명 시작 문구를 저장합니다.`r`n$prefix"
+    } else { '일정한 시작 문구를 찾지 못해 추천 기록을 남길 수 없습니다.' }
+
+    $kinds = @('prefix','contains','extension')
+    $condition = [Windows.Forms.ComboBox]::new()
+    $condition.SetBounds(26,286,168,28)
+    $condition.AccessibleName = '규칙 조건'
+    $condition.FlatStyle = 'Flat'
+    $condition.DropDownStyle = 'DropDownList'
+    $condition.BackColor = [JournalUI.PaintKit]::Panel
+    $condition.ForeColor = $ink
+    $condition.Items.AddRange(@('파일명 시작','파일명 포함','확장자 일치'))
+    $dialog.Controls.Add($condition)
+    $value = New-OverrideField '규칙에 사용할 문구 또는 확장자' 206 286 412
+    $condition.Add_SelectedIndexChanged({
+        $value.Text = switch ($kinds[$condition.SelectedIndex]) {
+            'prefix'    { if ($prefix) { $prefix } else { $file.BaseName } }
+            'contains'  { $file.BaseName }
+            'extension' { $file.Extension.TrimStart('.') }
+        }
+    })
+    $condition.SelectedIndex = if ($prefix) { 0 } else { 1 }
+    $ruleHint = New-Caption '같은 조건의 규칙은 교체합니다. 이번만 직접 지정한 다른 파일은 그대로 둡니다.' 24 318 596 28 $dialog.Font $soft -Parent $dialog
+    $cancel = New-Action '취소' 360 388 96 44 -Parent $dialog
+    $cancel.DialogResult = 'Cancel'
+    $dialog.CancelButton = $cancel
+    $apply = New-Action '위치 변경' 460 388 162 44 -Parent $dialog
+    $apply.Primary = $true
+    $dialog.AcceptButton = $apply
+    function Set-OverrideMode($saveRule) {
+        $once.Primary = !$saveRule
+        $always.Primary = $saveRule
+        $once.AccessibleDescription = if ($saveRule) { '' } else { '선택됨' }
+        $always.AccessibleDescription = if ($saveRule) { '선택됨' } else { '' }
+        $condition.Visible = $value.Visible = $ruleHint.Visible = $saveRule
+        $remember.Visible = $history.Visible = !$saveRule
+        $remember.Enabled = !$saveRule -and !!$prefix
+        if (!$remember.Enabled) { $remember.Checked = $false }
+        $hint.Text = if ($saveRule) { '유지 규칙 다음에 적용합니다. 위치가 함께 바뀐 다른 파일은 선택 해제됩니다.' }
+                     else { '현재 미리보기에서 이 파일의 위치만 바꿉니다. 다시 스캔하면 초기화됩니다.' }
+        $apply.Text = if ($saveRule) { '규칙 저장' } else { '위치 변경' }
+    }
+    $once.Add_Click({ Set-OverrideMode $false })
+    $always.Add_Click({ Set-OverrideMode $true })
+    Set-OverrideMode $false
+    $apply.Add_Click({
+        try {
+            $dest = $target.Text.Trim().Replace('/','\')
+            if (!(Test-RelativeFolder $dest)) { throw '하위 폴더 이름을 입력하세요. 예시   업무\영수증' }
+            if (!(Test-RouteFolder $dest 'manual')) { throw '이 위치는 사용할 수 없습니다. 날짜 폴더와 프로젝트는 보호됩니다.' }
+            $rule = $null
+            if ($always.Primary) {
+                $rule = [pscustomobject]@{ Kind=$kinds[$condition.SelectedIndex]; Value=$value.Text.Trim(); Dest=$dest }
+                $test = [pscustomobject]@{ Mode='model'; Rules=@($rule) }
+                [void](Assert-Profile $test)
+                if (!(Get-UserRoute $file $test)) { throw '조건이 선택한 파일과 일치하지 않습니다.' }
+            }
+            $dialog.Tag = [pscustomobject]@{ Dest=$dest; Rule=$rule; Remember=$remember.Checked }
+            $dialog.DialogResult = 'OK'
+        } catch {
+            [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'이동 위치 확인','OK','Warning')
+        }
+    })
+    try {
+        if ($dialog.ShowDialog($Form) -eq 'OK') { return $dialog.Tag }
+    } finally {
+        $dialog.Dispose()
+        $heading.Dispose()
+    }
+}
+
+function Set-PreviewDestination($Item,$Result) {
+    $entry = $Item.Tag
+    $dest = $Result.Dest
+    if ($script:Busy -or $Item.ListView -ne $List -or $entry.IsFolder -or $entry.Root -ne $script:Downloads -or
+        (Get-RootBlock) -or !(Test-RouteFolder $dest 'manual')) {
+        throw '이 항목이나 이동 위치가 보호되어 있습니다. 다시 스캔하세요.'
+    }
+    $file = [IO.FileInfo]::new($entry.File.FullName)
+    if ($file.DirectoryName -ne $script:Downloads -or !$file.Exists -or !(Test-LooseFile $file) -or
+        $file.LastWriteTimeUtc.Ticks -ne $entry.SnapshotTicks -or $file.Length -ne $entry.SnapshotSize) {
+        throw '파일이 변경되었습니다. 다시 스캔하세요.'
+    }
+    $profileNow = Get-FolderProfile $script:Downloads
+    if ((Get-UserRoute $file $profileNow).Keep) { throw '이 파일에는 유지 규칙이 적용됩니다.' }
+    $basis = '직접 지정'
+    $message = '이번 미리보기에만 적용했습니다. 이동 버튼을 누르기 전까지 파일은 그대로입니다.'
+    if ($Result.Rule) {
+        $rule = $Result.Rule
+        $single = [pscustomobject]@{ Mode='model'; Rules=@($rule) }
+        Assert-Profile $single
+        if ($rule.Kind -eq 'keep' -or (Get-UserRoute $file $single).Dest -ne $dest) { throw '선택 파일과 규칙이 일치하지 않습니다.' }
+        $others = @($profileNow.Rules | Where-Object {
+            $_.Kind -ne $rule.Kind -or $(if ($rule.Kind -eq 'extension') {
+                $_.Value.TrimStart('.') -ne $rule.Value.TrimStart('.')
+            } else { $_.Value -ne $rule.Value })
+        })
+        $profileNow.Rules = @($rule) + $others
+        Save-FolderProfile $script:Downloads $profileNow
+        $script:Profile = $profileNow
+        Show-ProfileSummary
+        $basis = "내 규칙 · $($rule.Value)"
+        # Refresh other matches without silently selecting a new destination for them.
+        $changed = 0
+        $script:Batch = $true
+        $List.BeginUpdate()
+        try {
+            foreach ($other in $List.Items) {
+                $target = $other.Tag
+                if ($other -eq $Item -or $target.IsFolder -or $target.Basis -eq '직접 지정' -or
+                    $target.Dest -eq $dest -or !(Get-UserRoute $target.File $single)) { continue }
+                $target.Dest = $dest
+                $target.Basis = "확인 필요 · $($rule.Value)"
+                if (!$target.Unknown) { $script:Reviews.Add($other) }
+                $target.Unknown = $true
+                $other.SubItems[2].Text = $dest
+                $other.SubItems[3].Text = $target.Basis
+                $other.ToolTipText = "$($target.File.Name)   →   $dest"
+                $other.Checked = $false
+                $changed++
+            }
+        } finally { $List.EndUpdate(); $script:Batch = $false }
+        $message = if ($changed) { "규칙을 저장했습니다. 위치가 함께 바뀐 다른 파일 $($changed)개는 검토 후 체크하세요." }
+            else { '규칙을 저장했습니다. 다음 스캔부터 일치하는 파일에 자동으로 적용됩니다.' }
+    } elseif ($Result.Remember) {
+        if (!(Get-CorrectionPrefix $file) -or !(Test-HintDestination $script:Downloads $dest)) {
+            throw '추천용 기록을 남길 수 없습니다. 기록 옵션을 끄고 다시 시도하세요.'
+        }
+        Save-CorrectionHint $script:Downloads $file $dest
+        $message = '이번 미리보기에 적용하고 시작 문구를 기록했습니다. 정리 설정에서 규칙 추천을 확인하세요.'
+    }
+    $entry.Dest = $dest
+    $entry.Basis = $basis
+    $entry.Unknown = $false
+    [void]$script:Reviews.Remove($Item)
+    $Item.SubItems[2].Text = $dest
+    $Item.SubItems[3].Text = $basis
+    $Item.ToolTipText = "$($file.Name)   →   $dest"
+    $Item.Checked = $true
+    Update-Selection
+    $Status.Text = $message
+}
+$BtnChange.Add_Click({
+    if (!$BtnChange.Enabled) { return }
+    $item = $List.SelectedItems[0]
+    try {
+        $result = Show-OverrideDialog $item.Tag
+        if ($result) { Set-PreviewDestination $item $result }
+    } catch { [void][Windows.Forms.MessageBox]::Show($Form,$_.Exception.Message,'위치 변경 실패','OK','Warning') }
+})
+$List.Add_KeyDown({
+    if ($_.KeyCode -eq 'F2') {
+        $_.SuppressKeyPress = $true
+        $BtnChange.PerformClick()
+    }
+})
+
+function Show-RulePicker($Owner,$Items,[switch]$Suggestions) {
+    $pick = [Windows.Forms.Form]::new()
+    $pick.Text = if ($Suggestions) { '규칙 추천' } else { '업무별 템플릿' }
+    $pick.StartPosition = 'CenterParent'
+    $pick.FormBorderStyle = 'FixedDialog'
+    $listHeight = 72 * [Math]::Min(5, $Items.Count)
+    $pick.ClientSize = [Drawing.Size]::new(712,($listHeight+172))
+    $pick.MaximizeBox = $pick.MinimizeBox = $pick.ShowInTaskbar = $false
+    $pick.BackColor = $Owner.BackColor
+    $pick.ForeColor = $Owner.ForeColor
+    $pick.Font = $Owner.Font
+    $pick.Add_HandleCreated({
+        $dark = 1
+        [void][JournalUI.PaintKit]::DwmSetWindowAttribute($pick.Handle,20,[ref]$dark,4)
+    })
+    $heading = New-JournalFont 24 Bold
+    [void](New-Caption $pick.Text 24 18 664 32 $heading $pick.ForeColor -Parent $pick)
+    $help = if ($Suggestions) { '선택한 규칙을 목록 끝에 추가합니다. 순서를 확인하고 설정을 저장하세요.' }
+        else { '한 가지를 선택해 현재 편집 내용을 교체합니다. 저장하기 전에 수정하거나 취소할 수 있습니다.' }
+    [void](New-Caption $help 24 52 664 28 $pick.Font $soft -Parent $pick)
+    $panel = [Windows.Forms.Panel]::new()
+    $panel.SetBounds(26,94,660,$listHeight)
+    $panel.AutoScroll = $true
+    $pick.Controls.Add($panel)
+    $cancelPick = New-Action '취소' 432 ($listHeight+106) 96 44 -Parent $pick
+    $cancelPick.DialogResult = 'Cancel'
+    $pick.CancelButton = $cancelPick
+    $confirm = New-Action '템플릿 사용' 532 ($listHeight+106) 158 44 -Parent $pick
+    if ($Suggestions) { $confirm.Text = '목록에 추가' }
+    $confirm.Primary = $true
+    $confirm.Enabled = $false
+    $confirm.DialogResult = 'OK'
+    $options = @(for ($n=0; $n -lt $Items.Count; $n++) {
+        $candidate = $Items[$n]
+        $tile = [Windows.Forms.Panel]::new()
+        $tile.SetBounds(0,(72*$n),$(if ($Items.Count -gt 5) {636} else {660}),68)
+        $tile.BackColor = [JournalUI.PaintKit]::Panel
+        $panel.Controls.Add($tile)
+        $option = [JournalUI.Option]::new()
+        $option.Tag = $candidate
+        $option.SetBounds(12,4,($tile.Width-24),32)
+        $option.Font = $buttonFont
+        if ($Suggestions) {
+            $label = if ($candidate.Kind -eq 'prefix') { '파일명 시작' } else { '확장자 일치' }
+            $option.Text = "$label    $($candidate.Value)     →     $($candidate.Dest)"
+            $detail = $candidate.Reason
+        } else {
+            $option.Text = "$($candidate.Name)     ·     규칙 $($candidate.Profile.Rules.Count)개"
+            $detail = $candidate.Description
+        }
+        $option.AccessibleDescription = $detail
+        $tile.Controls.Add($option)
+        $info = New-Caption $detail 36 34 ($tile.Width-48) 26 $pick.Font $soft -Parent $tile
+        $info.Cursor = 'Hand'
+        $info.Tag = $option
+        $info.Add_Click({ $this.Tag.Checked = !$this.Tag.Checked })
+        $option.Add_CheckedChanged({
+            if (!$Suggestions -and $this.Checked) {
+                foreach ($other in $options) { if ($other -ne $this) { $other.Checked = $false } }
+            }
+            $this.Parent.BackColor = if ($this.Checked) { [JournalUI.PaintKit]::Hex('#423455') } else { [JournalUI.PaintKit]::Panel }
+            $this.Invalidate()
+            $checked = @($options | Where-Object { $_.Checked }).Count
+            $confirm.Enabled = $checked -gt 0
+            if ($Suggestions) { $confirm.Text = "$checked" + '개 규칙 추가' }
+        })
+        $option
+    })
+    try {
+        if ($pick.ShowDialog($Owner) -eq 'OK') {
+            foreach ($option in $options) { if ($option.Checked) { $option.Tag } }
+        }
+    } finally { $pick.Dispose(); $heading.Dispose() }
+}
+
 function Show-ProfileDialog($Profile) {
     $editor = [Windows.Forms.Form]::new()
     $editor.Text = '폴더별 정리 설정'
     $editor.StartPosition = 'CenterParent'
     $editor.FormBorderStyle = 'FixedDialog'
-    $editor.ClientSize = [Drawing.Size]::new(776,558)
+    $editor.ClientSize = [Drawing.Size]::new(776,610)
     $editor.MaximizeBox = $editor.MinimizeBox = $editor.ShowInTaskbar = $false
     $editor.Font = $Form.Font
     $editor.BackColor = [JournalUI.PaintKit]::Bg
@@ -1192,16 +1793,22 @@ function Show-ProfileDialog($Profile) {
         $button.Add_Click({ Select-ProfileMode $this.Tag })
         $button
     })
-    Select-ProfileMode $Profile.Mode
+    $template = New-ProfileButton '업무별 템플릿' 24 140 158
+    $suggest = New-ProfileButton '규칙 추천' 186 140 132
+    $import = New-ProfileButton '가져오기' 506 140 120
+    $export = New-ProfileButton '내보내기' 630 140 120
+    $forget = New-ProfileButton '수정 기록 삭제' 156 546 152
+    $forget.Quiet = $true
+    $forget.Enabled = [IO.File]::Exists((Get-CorrectionPath $script:Downloads))
 
-    Add-ProfileLabel '우선 규칙' 144 112 $buttonFont $editor.ForeColor
-    $add = New-ProfileButton '규칙 추가' 366 138 108
-    $up = New-ProfileButton '위로' 478 138 84
-    $down = New-ProfileButton '아래로' 566 138 88
-    $remove = New-ProfileButton '삭제' 658 138 92
-    Add-ProfileLabel '위에서 처음 맞는 규칙 하나를 적용합니다. 일치하지 않으면 기본 분류를 사용합니다.' 181 724 $editor.Font $soft
+    Add-ProfileLabel '우선 규칙' 196 112 $buttonFont $editor.ForeColor
+    $add = New-ProfileButton '규칙 추가' 366 190 108
+    $up = New-ProfileButton '위로' 478 190 84
+    $down = New-ProfileButton '아래로' 566 190 88
+    $remove = New-ProfileButton '삭제' 658 190 92
+    Add-ProfileLabel '유지 조건이 최우선입니다. 이동 규칙은 위에서 처음 맞는 하나를 적용합니다.' 233 724 $editor.Font $soft
     $grid = [Windows.Forms.DataGridView]::new()
-    $grid.SetBounds(28,220,720,194)
+    $grid.SetBounds(28,272,720,194)
     $grid.AccessibleName = '우선 규칙 목록'
     $grid.AllowUserToAddRows = $grid.AllowUserToDeleteRows = $grid.AllowUserToResizeRows = $false
     $grid.MultiSelect = $grid.RowHeadersVisible = $grid.EnableHeadersVisualStyles = $false
@@ -1217,8 +1824,8 @@ function Show-ProfileDialog($Profile) {
     $grid.ColumnHeadersHeight = 34
     $grid.RowTemplate.Height = 32
     $grid.AutoSizeColumnsMode = 'Fill'
-    $kinds = @('contains','extension','keep')
-    $kindNames = @('파일명 포함','확장자 일치','파일명 포함 시 유지')
+    $kinds = @('contains','extension','keep','prefix')
+    $kindNames = @('파일명 포함','확장자 일치','파일명 포함 시 유지','파일명 시작')
     $choices = [Windows.Forms.DataGridViewComboBoxColumn]::new()
     $choices.Name = 'Kind'
     $choices.HeaderText = '조건'
@@ -1270,10 +1877,102 @@ function Show-ProfileDialog($Profile) {
         if ($_.ColumnIndex -eq 0 -and $_.RowIndex -ge 0) { Set-RuleDestination $grid.Rows[$_.RowIndex] }
     })
     $grid.Add_SelectionChanged({ Update-RuleControls })
-    foreach ($rule in $Profile.Rules) {
-        Add-RuleRow $kindNames[[array]::IndexOf($kinds,$rule.Kind)] $rule.Value $rule.Dest
+    function Get-EditorProfile {
+        if (!$grid.EndEdit()) { throw '편집 중인 규칙을 확인하세요.' }
+        $rules = @(foreach ($row in $grid.Rows) {
+            $kind = $kinds[[array]::IndexOf($kindNames,$row.Cells[0].Value)]
+            [pscustomobject]@{
+                Kind = $kind
+                Value = ([string]$row.Cells[1].Value).Trim()
+                Dest = ([string]$row.Cells[2].Value).Trim()
+            }
+        })
+        $draft = [pscustomobject]@{ Mode=($modeButtons | Where-Object { $_.Primary }).Tag; Rules=$rules }
+        if (@($rules | Where-Object { !$_.Value -or ($_.Kind -ne 'keep' -and !$_.Dest) }).Count) {
+            throw '비어 있는 규칙을 채우거나 삭제하세요. 유지 규칙은 검색어만 입력합니다.'
+        }
+        Assert-Profile $draft
+        return $draft
     }
-    Update-RuleControls
+    function Add-EditorRules($Rules) {
+        foreach ($rule in $Rules) {
+            Add-RuleRow $kindNames[[array]::IndexOf($kinds,$rule.Kind.ToLowerInvariant())] $rule.Value $rule.Dest
+        }
+        Update-RuleControls
+    }
+    function Set-EditorProfile($Draft) {
+        $grid.Rows.Clear()
+        Select-ProfileMode $Draft.Mode
+        Add-EditorRules $Draft.Rules
+    }
+    Set-EditorProfile $Profile
+    $template.Add_Click({
+        $choice = Show-RulePicker $editor @(Get-ProfileTemplates)
+        if ($choice) { Set-EditorProfile $choice.Profile }
+    })
+    $suggest.Add_Click({
+        try {
+            $draft = Get-EditorProfile
+            $block = Get-RootBlock
+            if ($block) { throw $block }
+            $editor.UseWaitCursor = $true
+            $info = @{}
+            try { $matchesFound = @(Get-RuleSuggestions $script:Downloads $draft $info) }
+            finally { $editor.UseWaitCursor = $false }
+            if ($info.Skipped) {
+                $reason = "$($info.Skipped) 기존 폴더 분석을 생략했습니다. 수정 기록에서 규칙 $($matchesFound.Count)개를 찾았습니다."
+                [void][Windows.Forms.MessageBox]::Show($editor,$reason,'규칙 추천','OK','Information')
+                if (!$matchesFound.Count) { return }
+            }
+            if (!$matchesFound.Count) {
+                [void][Windows.Forms.MessageBox]::Show($editor,
+                    '새로 추천할 규칙이 없습니다. 한 하위 폴더에만 모인 파일 3개 이상이나 같은 시작 문구로 2회 이상 기록한 수정이 필요합니다.',
+                    '규칙 추천','OK','Information')
+                return
+            }
+            $chosen = @(Show-RulePicker $editor $matchesFound -Suggestions)
+            if ($chosen.Count) {
+                $start = $grid.RowCount
+                Add-EditorRules $chosen
+                $grid.CurrentCell = $grid.Rows[$start].Cells[1]
+            }
+        } catch { [void][Windows.Forms.MessageBox]::Show($editor,$_.Exception.Message,'규칙 추천','OK','Warning') }
+    })
+    $forget.Add_Click({
+        $msg = '이 폴더의 추천용 수정 기록을 지금 삭제할까요? 저장된 규칙과 이동 내역은 그대로 남습니다.'
+        if ([Windows.Forms.MessageBox]::Show($editor,$msg,'수정 기록 삭제','YesNo','Question','Button2') -ne 'Yes') { return }
+        try {
+            Clear-CorrectionHints $script:Downloads
+            $forget.Enabled = $false
+        } catch { [void][Windows.Forms.MessageBox]::Show($editor,$_.Exception.Message,'삭제 실패') }
+    })
+    $export.Add_Click({
+        $fileDialog = [Windows.Forms.SaveFileDialog]::new()
+        try {
+            $draft = Get-EditorProfile
+            $fileDialog.Title = '편집 중인 설정 내보내기'
+            $fileDialog.Filter = '정리 규칙 (*.json)|*.json'
+            $fileDialog.FileName = '정리 규칙.json'
+            $fileDialog.OverwritePrompt = $true
+            if ($fileDialog.ShowDialog($editor) -eq 'OK') { Export-RuleProfile $draft $fileDialog.FileName }
+        } catch { [void][Windows.Forms.MessageBox]::Show($editor,$_.Exception.Message,'내보내기 실패','OK','Warning') }
+        finally { $fileDialog.Dispose() }
+    })
+    $import.Add_Click({
+        $fileDialog = [Windows.Forms.OpenFileDialog]::new()
+        try {
+            $fileDialog.Title = '정리 규칙 가져오기'
+            $fileDialog.Filter = '정리 규칙 (*.json)|*.json'
+            if ($fileDialog.ShowDialog($editor) -ne 'OK') { return }
+            $draft = Import-RuleProfile $fileDialog.FileName
+            $msg = "기본 분류와 규칙 $($draft.Rules.Count)개로 현재 편집 내용을 교체할까요? 설정 저장 전에는 적용되지 않습니다."
+            if ([Windows.Forms.MessageBox]::Show($editor,$msg,'규칙 가져오기','YesNo','Question') -eq 'Yes') {
+                Set-EditorProfile $draft
+            }
+        } catch { [void][Windows.Forms.MessageBox]::Show($editor,$_.Exception.Message,'가져오기 실패','OK','Warning') }
+        finally { $fileDialog.Dispose() }
+    })
+
     $add.Add_Click({
         Add-RuleRow $kindNames[0] '' ''
         $grid.CurrentCell = $grid.Rows[$grid.RowCount-1].Cells[1]
@@ -1286,33 +1985,19 @@ function Show-ProfileDialog($Profile) {
         if ($i -ge 0) { $grid.Rows.RemoveAt($i) }
         Update-RuleControls
     })
-    Add-ProfileLabel '예시   파일명 포함  ·  영수증  ·  경비\영수증        확장자 일치  ·  pdf  ·  읽을 자료' 421 720 $editor.Font $soft
-    Add-ProfileLabel '날짜 폴더와 프로젝트는 보호됩니다. 설정을 저장해도 파일은 이동하지 않습니다.' 454 720 $editor.Font $soft
-    $reset = New-ProfileButton '기본값 복원' 22 494 130
+    Add-ProfileLabel '예시   파일명 포함  ·  영수증  ·  경비\영수증        확장자 일치  ·  pdf  ·  읽을 자료' 473 720 $editor.Font $soft
+    Add-ProfileLabel '날짜 폴더와 프로젝트는 보호됩니다. 설정을 저장해도 파일은 이동하지 않습니다.' 506 720 $editor.Font $soft
+    $reset = New-ProfileButton '기본값 복원' 22 546 130
     $reset.Quiet = $true
     $reset.Add_Click({ $grid.Rows.Clear(); Select-ProfileMode 'model'; Update-RuleControls })
-    $cancel = New-ProfileButton '취소' 522 494 92
+    $cancel = New-ProfileButton '취소' 522 546 92
     $cancel.DialogResult = 'Cancel'
     $editor.CancelButton = $cancel
-    $save = New-ProfileButton '설정 저장' 620 494 132
+    $save = New-ProfileButton '설정 저장' 620 546 132
     $save.Primary = $true
     $save.Add_Click({
         try {
-            if (!$grid.EndEdit()) { return }
-            $rules = @(foreach ($row in $grid.Rows) {
-                $kind = $kinds[[array]::IndexOf($kindNames,$row.Cells[0].Value)]
-                [pscustomobject]@{
-                    Kind = $kind
-                    Value = ([string]$row.Cells[1].Value).Trim()
-                    Dest = ([string]$row.Cells[2].Value).Trim()
-                }
-            })
-            $result = [pscustomobject]@{ Mode=($modeButtons | Where-Object { $_.Primary }).Tag; Rules=$rules }
-            if (@($rules | Where-Object { !$_.Value -or ($_.Kind -ne 'keep' -and !$_.Dest) }).Count) {
-                throw '비어 있는 규칙을 채우거나 삭제하세요. 유지 규칙은 검색어만 입력합니다.'
-            }
-            [void](Assert-Profile $result)
-            $editor.Tag = $result
+            $editor.Tag = Get-EditorProfile
             $editor.DialogResult = 'OK'
         } catch {
             [void][Windows.Forms.MessageBox]::Show($editor,$_.Exception.Message,'규칙 확인','OK','Warning')
@@ -1483,8 +2168,10 @@ function Read-Plan {
             $dest = if ($d.Basis -like '내 규칙*') { $d.Dest } else { Get-RelativeDestination $d.Dest $script:Downloads }
             if (!$dest) { $script:AlreadyOk++; continue }
         }
-        if (!$routeChecks.ContainsKey($dest)) { $routeChecks[$dest] = Test-RouteFolder $dest $script:Profile.Mode }
-        if (!$routeChecks[$dest]) { $script:Protected++; continue }
+        $routeMode = if ($d.Basis -eq '수정 월') { $script:Profile.Mode } else { 'manual' }
+        $checkKey = "$routeMode|$dest"
+        if (!$routeChecks.ContainsKey($checkKey)) { $routeChecks[$checkKey] = Test-RouteFolder $dest $routeMode }
+        if (!$routeChecks[$checkKey]) { $script:Protected++; continue }
         $planList.Add([pscustomobject]@{
             File=$f; IsFolder=$folder; Root=$script:Downloads; Dest=$dest; Current=''; Basis=$d.Basis
             SnapshotTicks=$f.LastWriteTimeUtc.Ticks; SnapshotSize=$size
@@ -1524,7 +2211,7 @@ function Read-Plan {
         } catch { }
     }
     $Empty.Text = '이동할 항목이 없습니다. 기존 폴더와 보호된 항목은 그대로 유지합니다.'
-    $Status.Text = '검토 항목은 직접 체크하세요. 다운로드 출처는 생성 모델과 다를 수 있습니다.'
+    $Status.Text = '파일 한 줄을 선택하고 「위치 변경」 또는 F2를 누르세요. 주황색 항목은 검토 후 직접 체크하세요.'
 }
 
 

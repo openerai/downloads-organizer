@@ -196,6 +196,154 @@ try {
     $outside = New-Sample 'outside-project\keep.txt'
     $null = Restore-Plan @([pscustomobject]@{이동위치=$outside.FullName; 원래위치="$root\outside.txt"})
     Assert-Equal ([IO.File]::Exists($outside.FullName)) $true
+    # Only the built-in monthly classifier may use its designated dated path.
+    $month = $pic.LastWriteTime.ToString('yyyy-MM')
+    $monthly = [pscustomobject]@{ Mode='month'; Rules=@(
+        [pscustomobject]@{ Kind='extension'; Value='txt'; Dest="수정 월별\$month" }
+    )}
+    Save-FolderProfile $inbox $monthly
+    Invoke-Scan
+    Assert-Equal (Get-Entry 'file.txt') $null
+    Assert-Equal (Get-Entry $pic.Name).Dest "수정 월별\$month"
+    Save-FolderProfile $inbox (New-DefaultProfile)
+
+    # Templates are independent drafts. Transfer only rules and mode.
+    function Assert-Rejected([scriptblock]$action) {
+        $failed = $false
+        try { $null = & $action } catch { $failed = $true }
+        if (!$failed) { throw "Unexpectedly accepted $action" }
+    }
+    $templates = @(Get-ProfileTemplates)
+    Assert-Equal $templates.Count 5
+    $json = Join-Path $root 'rules.json'
+    foreach ($sample in $templates) {
+        Assert-Profile $sample.Profile
+        Export-RuleProfile $sample.Profile $json
+        $loaded = Import-RuleProfile $json
+        Assert-Equal ($loaded | ConvertTo-Json -Depth 5) ($sample.Profile | ConvertTo-Json -Depth 5)
+    }
+    Assert-Equal (Get-UserRoute ([IO.FileInfo]'PROMPT_scene.txt') $templates[0].Profile).Dest '05_AI모델-워크플로\프롬프트'
+    Assert-Equal (Get-UserRoute ([IO.FileInfo]'계약서.pdf') $templates[1].Profile).Dest '업무\계약서'
+    Assert-Equal (Get-UserRoute ([IO.FileInfo]'과제_논문.pdf') $templates[4].Profile).Dest '학습\과제'
+    $draft = New-DefaultProfile
+    $draft | Add-Member -NotePropertyName Root -NotePropertyValue $inbox
+    Export-RuleProfile $draft $json
+    Assert-Equal (Import-RuleProfile $json).Rules.Count 0
+    Assert-Equal ([IO.File]::ReadAllText($json).Contains('Root')) $false
+    foreach ($badJson in @(
+        '{"Schema":"downloads-organizer.rules","Version":2,"Mode":"type","Rules":[]}',
+        '{"Schema":"downloads-organizer.rules","Version":1,"Mode":"type","Rules":[{"Kind":"contains","Value":"a","Dest":"../escape"}]}',
+        '{"Schema":"downloads-organizer.rules","Version":1,"Mode":"type","Rules":[],"History":[]}',
+        '{"Schema":"downloads-organizer.rules","Version":1,"Mode":"type","Rules":[{"Kind":"unknown","Value":"a","Dest":"x"}]}'
+    )) {
+        [IO.File]::WriteAllText($json,$badJson)
+        Assert-Rejected { Import-RuleProfile $json }
+    }
+    [IO.File]::WriteAllText($json,('x' * (256KB+1)))
+    Assert-Rejected { Import-RuleProfile $json }
+
+    # Recognition, manual overrides, and recommendations share the same safety boundary.
+    $base = $script:Downloads = Join-Path $root 'patterns'
+    foreach ($rel in 'game\Assets\a.png','game\ProjectSettings\game.txt','dev\.venv\config','data\src\code.py',
+            'data\requirements.txt','studio\ComfyUI\main.py','studio\python_embeded\env.txt','docs\SKILL.md') {
+        $null = New-Sample $rel
+    }
+    foreach ($n in 1..3) {
+        foreach ($folder in 'game','dev','data','studio','docs','2026-03-05 촬영','other\nested','00_정리로그') {
+            $null = New-Sample "$folder\Secret_$n.dat"
+        }
+        $null = New-Sample "Finance\Invoice_$n.pdf"
+        $null = New-Sample "Charts\$n.xlsx"
+        $null = New-Sample "Mixed\Shared_$n.csv"
+    }
+    $null = New-Sample 'Elsewhere\Shared_4.csv'
+    foreach ($folder in 'game\Assets','dev','data\src','studio','docs') {
+        $script:Downloads = Join-Path $base $folder
+        Invoke-Scan
+        Assert-Equal $List.Items.Count 0
+        Assert-Equal $Summary.Text '이 폴더는 보호됩니다'
+        Assert-Equal @(Get-RuleSuggestions $script:Downloads $script:Profile).Count 0
+    }
+    $script:Downloads = $base
+    $draft = New-DefaultProfile
+    $candidates = @(Get-RuleSuggestions $base $draft)
+    Assert-Equal $candidates.Count 2
+    Assert-Equal $candidates[0].Value 'Invoice_'
+    Assert-Equal $candidates[0].Dest 'Finance'
+    Assert-Equal $candidates[1].Value 'xlsx'
+    Assert-Equal $draft.Rules.Count 0
+    Assert-Equal ([IO.File]::Exists((Get-ProfilePath $base))) $false
+    Assert-Equal (Get-CorrectionPrefix 'IMG_99.jpg') ''
+    Assert-Equal (Get-CorrectionPrefix '납품-01.png') '납품-'
+    $first = New-Sample '납품-01.png'
+    $second = New-Sample '납품-02.png'
+    $null = New-Sample '납품-추가.pdf'
+    $null = New-Sample '납품-보관.png'
+    $null = New-Sample 'other-납품-00.png'
+    Invoke-Scan
+    $row = $List.Items | Where-Object { $_.Text -eq $first.Name }
+    $row.Selected = $true
+    Assert-Equal $BtnChange.Enabled $true
+    $once = [pscustomobject]@{ Dest='의뢰\최종'; Rule=$null; Remember=$false }
+    $reviewsBefore = $script:Reviews.Count
+    Set-PreviewDestination $row $once
+    Assert-Equal $row.Checked $true
+    Assert-Equal $row.SubItems[2].Text $once.Dest
+    Assert-Equal $row.Tag.Unknown $false
+    Assert-Equal $script:Reviews.Count ($reviewsBefore - 1)
+    Assert-Equal ([IO.File]::Exists((Get-CorrectionPath $base))) $false
+    Assert-Equal ([IO.File]::Exists((Get-ProfilePath $base))) $false
+    Assert-Equal ([IO.Directory]::Exists("$base\의뢰")) $false
+    Invoke-Scan
+    Assert-Equal ((Get-Entry $first.Name).Dest -ne $once.Dest) $true
+    Assert-Rejected { Set-PreviewDestination $row $once }
+    $once.Remember = $true
+    $row = $List.Items | Where-Object { $_.Text -eq $first.Name }
+    foreach ($bad in 'game\etc','dev','2026-03-05 촬영','../exit','docs','00_정리로그') {
+        Assert-Rejected { Set-PreviewDestination $row ([pscustomobject]@{Dest=$bad;Remember=$true}) }
+    }
+    Set-PreviewDestination $row $once
+    Set-PreviewDestination $row $once
+    Assert-Equal @(Get-RuleSuggestions $base $draft).Count 2
+    $row2 = $List.Items | Where-Object { $_.Text -eq $second.Name }
+    Set-PreviewDestination $row2 $once
+    $candidates = @(Get-RuleSuggestions $base $draft)
+    Assert-Equal $candidates.Count 3
+    Assert-Equal $candidates[0].Value '납품-'
+    Assert-Equal $candidates[0].Count 2
+    Assert-Equal $candidates[0].Dest $once.Dest
+    $history = [IO.File]::ReadAllText((Get-CorrectionPath $base))
+    Assert-Equal ($history -match '납품-01|납품-02|patterns|\.png') $false
+    Save-CorrectionHint $base $first '다른 위치'
+    Assert-Equal @(Get-RuleSuggestions $base $draft).Count 2
+    Clear-CorrectionHints $base
+    Assert-Equal ([IO.File]::Exists((Get-CorrectionPath $base))) $false
+    $draft.Rules = @([pscustomobject]@{Kind='keep'; Value='보관'; Dest=''})
+    Save-FolderProfile $base $draft
+    $rule = [pscustomobject]@{Kind='prefix'; Value='납품-'; Dest='클라이언트'}
+    $save = [pscustomobject]@{Dest=$rule.Dest; Rule=$rule; Remember=$false}
+    $auto = $List.Items | Where-Object { $_.Text -eq '납품-추가.pdf' }
+    Assert-Equal $auto.Checked $true
+    Set-PreviewDestination $row $save
+    Assert-Equal $auto.Checked $false
+    Assert-Equal $auto.Tag.Dest $save.Dest
+    Assert-Equal $auto.Tag.Unknown $true
+    Assert-Equal $row.Tag.Dest $save.Dest
+    Assert-Equal $row2.Tag.Dest $once.Dest
+    Assert-Equal ([IO.File]::Exists($first.FullName)) $true
+    $rule.Dest = $save.Dest = '프로젝트별\최종'
+    Set-PreviewDestination $row $save
+    Assert-Equal (Get-FolderProfile $base).Rules.Count 2
+    Invoke-Scan
+    Assert-Equal (Get-Entry $first.Name).Dest $save.Dest
+    Assert-Equal (Get-Entry $second.Name).Dest $save.Dest
+    Assert-Equal (Get-Entry '납품-보관.png') $null
+    Assert-Equal ((Get-Entry 'other-납품-00.png').Dest -ne $save.Dest) $true
+    Move-Plan @((Get-Entry $first.Name))
+    Assert-Equal ([IO.File]::Exists("$base\프로젝트별\최종\납품-01.png")) $true
+    Assert-Equal ([IO.File]::Exists($second.FullName)) $true
+    $script:Downloads = $inbox
+
     if (!$SkipJunctionTest -and [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') {
         $link = Join-Path $inbox 'linked'
         $targetDir = [IO.Directory]::CreateDirectory("$root\separate")
