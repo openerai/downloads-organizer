@@ -1130,7 +1130,7 @@ function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
 }
 
 # Keep the manifest and the executable separate. Never accept a download URL from JSON.
-$script:Version = '1.6.0'
+$script:Version = '1.6.1'
 $script:UpdateBase = 'https://raw.githubusercontent.com/openerai/downloads-organizer'
 function Test-NewVersion([string]$RemoteVersion,[string]$LocalVersion) {
     return [version]$RemoteVersion -gt [version]$LocalVersion
@@ -1221,6 +1221,17 @@ function Restore-AppUpdate($AppDir,$Info) {
     if (!(Test-NewVersion $Info.Version $version)) { throw '이전 버전의 백업을 확인하세요.' }
     [IO.File]::Replace("$path.bak",$path,[System.Management.Automation.Language.NullString]::Value)
     Write-UpdateStamp $AppDir $version
+}
+
+function Open-UpdateLock([string]$AppDir) {
+    $file = [IO.FileInfo]::new([IO.Path]::Combine($AppDir,'DownloadsOrganizer.update.lock'))
+    if ($file.Exists -and ($file.Length -ne 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw '업데이트 잠금 경로에 다른 파일이 있습니다.'
+    }
+    # Open an abandoned zero-byte marker, but never share an active handle. Without
+    # typed arguments PowerShell 5.1 binds DeleteOnClose to the Boolean useAsync overload.
+    return [IO.FileStream]::new($file.FullName,[IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
 }
 
 function Install-AppUpdate($AppDir,$Info,[byte[]]$Bytes) {
@@ -2303,8 +2314,7 @@ function Show-UpdateDialog {
         catch { Show-UpdateFailure '새 버전을 받을 수 없습니다. 잠시 후 다시 확인하세요.'; return }
         finally { if ($state.Request) { $state.Request.Client.Dispose(); $state.Request = $null } }
         try {
-            $lockPath = [IO.Path]::Combine($PSScriptRoot,'DownloadsOrganizer.update.lock')
-            $state.Lock = [IO.FileStream]::new($lockPath,'CreateNew','ReadWrite','None',1,'DeleteOnClose')
+            $state.Lock = Open-UpdateLock $PSScriptRoot
             Install-AppUpdate $PSScriptRoot $state.Info $bytes
             $state.Replaced = $true
             $state.Phase = 'Restart'

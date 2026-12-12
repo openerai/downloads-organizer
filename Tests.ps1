@@ -409,6 +409,20 @@ try {
         $json = @{version=$version;sha256=$hash;notes=@('업데이트 확인')} | ConvertTo-Json
         [pscustomobject]@{ Bytes=[IO.File]::ReadAllBytes($payload); Info=(ConvertTo-UpdateInfo $json); Json=$json }
     }
+    # Legacy installations may leave a zero-byte marker after the handle closes.
+    $marker = Join-Path $appDir 'DownloadsOrganizer.update.lock'
+    [IO.File]::WriteAllText($marker,'keep')
+    Assert-Rejected { Open-UpdateLock $appDir }
+    Assert-Equal ([IO.File]::ReadAllText($marker)) 'keep'
+    [IO.File]::WriteAllBytes($marker,[byte[]]@())
+    foreach ($pass in 1..2) {
+        $guard = Open-UpdateLock $appDir
+        try {
+            Assert-Equal $guard.IsAsync $false
+            Assert-Rejected { Open-UpdateLock $appDir }
+        } finally { $guard.Dispose() }
+        Assert-Equal ([IO.File]::Exists($marker)) $false
+    }
     $old = New-TestUpdate '1.5.0'
     $next = New-TestUpdate '1.5.1'
     Assert-Equal $next.Info.Notes[0] '업데이트 확인'
