@@ -360,6 +360,83 @@ try {
             [IO.Directory]::Delete($link,$false)
         }
     }
+    # A startup hint never auto-installs, and a scan cannot be interrupted by an update.
+    Set-UpdateBadge ([pscustomobject]@{Version='99.0.0'})
+    Assert-Equal $BtnUpdate.Primary $true
+    Set-Busy $true
+    Assert-Equal $BtnUpdate.Enabled $false
+    Set-Busy $false
+    Assert-Equal $BtnUpdate.Enabled $true
+    Set-UpdateBadge ([pscustomobject]@{Version=$script:Version})
+    Assert-Equal $BtnUpdate.Text '업데이트 확인'
+    Assert-Equal $BtnUpdate.Primary $false
+    Assert-Equal $script:CheckRequest $null
+    # The published checksum must match bytes from both the checkout and release ZIP.
+    $info = ConvertTo-UpdateInfo ([IO.File]::ReadAllText("$PSScriptRoot\version.json"))
+    $body = [IO.File]::ReadAllBytes("$PSScriptRoot\DownloadsOrganizer.ps1")
+    Assert-Equal (Get-UpdateHash $body) $info.Sha256
+    Assert-Equal (Get-AppScriptVersion $body) $info.Version
+    Assert-Equal $script:Version $info.Version
+    # Exercise the offline updater in a private app directory without running its payload.
+    Assert-Equal (Test-NewVersion '1.10.0' '1.9.9') $true
+    Assert-Equal (Test-NewVersion '1.5.0' '1.5.0') $false
+    Assert-Equal (Test-NewVersion '1.4.9' '1.5.0') $false
+    $appDir = "$root\업데이트 테스트"
+    [void][IO.Directory]::CreateDirectory($appDir)
+    $app = "$appDir\DownloadsOrganizer.ps1"
+    $stamp = "$appDir\version.txt"
+    $settingsFile = "$appDir\settings.json"
+    [IO.File]::WriteAllText($settingsFile,'{"keep":true}')
+    function New-TestUpdate($version,$extra='',$bom=$true) {
+        $payload = "$root\sample.ps1"
+        $source = '$script:Version = ''{0}''' -f $version
+        [IO.File]::WriteAllText($payload,$source + [Environment]::NewLine + $extra,[Text.UTF8Encoding]::new($bom))
+        $hash = (Get-FileHash -LiteralPath $payload).Hash.ToLowerInvariant()
+        $json = @{version=$version;sha256=$hash;notes=@('업데이트 확인')} | ConvertTo-Json
+        [pscustomobject]@{ Bytes=[IO.File]::ReadAllBytes($payload); Info=(ConvertTo-UpdateInfo $json); Json=$json }
+    }
+    $old = New-TestUpdate '1.5.0'
+    $next = New-TestUpdate '1.5.1'
+    Assert-Equal $next.Info.Notes[0] '업데이트 확인'
+    foreach ($bad in @($next.Json.Replace('1.5.1','1.5.x'),($next.Json -replace '[0-9a-f]{64}','bad'),
+        ($next.Json -replace '\[\s*"업데이트 확인"\s*\]','123'))) {
+        Assert-Rejected { ConvertTo-UpdateInfo $bad }
+    }
+    foreach ($badNotes in '[]','["line\nbreak"]',('["'+('x'*241)+'"]'),('["x"'+(',"x"'*8)+']')) {
+        $invalidManifest = $next.Json -replace '\[\s*"업데이트 확인"\s*\]',$badNotes
+        Assert-Rejected { ConvertTo-UpdateInfo $invalidManifest }
+    }
+    [IO.File]::WriteAllBytes($app,$old.Bytes)
+    [IO.File]::WriteAllText($stamp,'1.5.0')
+    $broken = New-TestUpdate '1.5.1' 'if ('
+    $noBom = New-TestUpdate '1.5.1' '' $false
+    $mismatch = New-TestUpdate '1.5.2'
+    $wrongInfo = ConvertTo-UpdateInfo ($mismatch.Json.Replace('1.5.2','1.5.1'))
+    Assert-Rejected { Install-AppUpdate $appDir $next.Info $mismatch.Bytes }
+    Assert-Rejected { Install-AppUpdate $appDir $broken.Info $broken.Bytes }
+    Assert-Rejected { Install-AppUpdate $appDir $noBom.Info $noBom.Bytes }
+    Assert-Rejected { Install-AppUpdate $appDir $wrongInfo $mismatch.Bytes }
+    Assert-Equal (Get-FileHash -LiteralPath $app).Hash $old.Info.Sha256
+    Assert-Equal ([IO.File]::ReadAllText($stamp).Trim()) '1.5.0'
+    $null = Install-AppUpdate $appDir $next.Info $next.Bytes
+    Assert-Equal (Get-FileHash -LiteralPath "$app.bak").Hash $old.Info.Sha256
+    Assert-Equal ([IO.File]::ReadAllText($stamp).Trim()) '1.5.1'
+    Assert-Rejected { Install-AppUpdate $appDir $old.Info $old.Bytes }
+    Assert-Equal (Get-FileHash -LiteralPath $app).Hash $next.Info.Sha256
+    [IO.File]::WriteAllBytes($app,$mismatch.Bytes)
+    Assert-Rejected { Restore-AppUpdate $appDir $next.Info }
+    Assert-Equal (Get-FileHash -LiteralPath $app).Hash $mismatch.Info.Sha256
+    [IO.File]::WriteAllBytes($app,$next.Bytes)
+    $null = Restore-AppUpdate $appDir $next.Info
+    Assert-Equal (Get-FileHash -LiteralPath $app).Hash $old.Info.Sha256
+    Assert-Equal ([IO.File]::ReadAllText($stamp).Trim()) '1.5.0'
+    Assert-Equal ([IO.File]::ReadAllText($settingsFile)) '{"keep":true}'
+    # Simulate two consecutive portable updates. The backup should always be the immediate predecessor.
+    [IO.File]::Delete($stamp)
+    Install-AppUpdate $appDir $next.Info $next.Bytes
+    Install-AppUpdate $appDir $mismatch.Info $mismatch.Bytes
+    Assert-Equal (Get-FileHash -LiteralPath "$app.bak").Hash $next.Info.Sha256
+    Assert-Equal ([IO.File]::ReadAllText($stamp).Trim()) '1.5.2'
     'PASS'
 } finally {
     $Form.Dispose()

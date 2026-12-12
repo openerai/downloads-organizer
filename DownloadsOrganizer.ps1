@@ -1,12 +1,12 @@
 ﻿# 다운로드 정리 - 이미지/영상/오디오를 모델 종류별로 세분화
 # 삭제 없음 / 미리보기 후 실행 / 이동 내역 CSV 기록 / 마지막 정리 되돌리기 지원
 
-param([switch]$LibraryOnly, [switch]$NoShow)
+param([switch]$LibraryOnly, [switch]$NoShow, [string]$UpdateSignal)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 trap {
-    if ($LibraryOnly -or $NoShow) { throw $_ }
+    if ($LibraryOnly -or $NoShow -or $UpdateSignal) { throw $_ }
     $errText = $_.Exception.Message + "`r`n" + $_.ScriptStackTrace
     try {
         $logPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '다운로드정리-오류로그.txt'
@@ -1129,6 +1129,130 @@ function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
         @{Expression={ $_.Kind -eq 'prefix' };Descending=$true},@{Expression='Count';Descending=$true},Value | Select-Object -First 12
 }
 
+# Keep the manifest and the executable separate. Never accept a download URL from JSON.
+$script:Version = '1.5.0'
+$script:UpdateBase = 'https://raw.githubusercontent.com/openerai/downloads-organizer'
+function Test-NewVersion([string]$RemoteVersion,[string]$LocalVersion) {
+    return [version]$RemoteVersion -gt [version]$LocalVersion
+}
+
+function ConvertTo-UpdateInfo([string]$Json) {
+    $document = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+    if (!$Json.TrimStart().StartsWith('{') -or $document.version -isnot [string] -or
+        $document.version -notmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\z' -or
+        $document.sha256 -isnot [string] -or $document.sha256 -notmatch '^[0-9a-f]{64}\z' -or
+        $document.notes -isnot [array] -or $document.notes.Count -lt 1 -or $document.notes.Count -gt 8) {
+        throw '버전 정보가 올바르지 않습니다.'
+    }
+    foreach ($line in $document.notes) {
+        if ($line -isnot [string] -or [string]::IsNullOrWhiteSpace($line) -or
+            $line.Length -gt 240 -or $line -match '[\x00-\x1f\x7f]') { throw '업데이트 설명을 확인할 수 없습니다.' }
+    }
+    return [pscustomobject]@{ Version=$document.version; Sha256=$document.sha256; Notes=$document.notes }
+}
+
+function New-UpdateRequest($Info=$null) {
+    Add-Type -AssemblyName System.Net.Http -ErrorAction Stop
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    try {
+        if ($Info) {
+            if ($Info.Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw '잘못된 버전입니다.' }
+            $uri = "$script:UpdateBase/v$($Info.Version)/DownloadsOrganizer.ps1"
+            $client.MaxResponseContentBufferSize = 4MB
+            $client.Timeout = [TimeSpan]::FromSeconds(45)
+        } else {
+            $uri = "$script:UpdateBase/main/version.json?check=$([DateTime]::UtcNow.Ticks)"
+            $client.MaxResponseContentBufferSize = 32KB
+            $client.Timeout = [TimeSpan]::FromSeconds(10)
+        }
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd("DownloadsOrganizer/$script:Version")
+        return [pscustomobject]@{ Client=$client; Task=$client.GetByteArrayAsync($uri) }
+    } catch { $client.Dispose(); throw }
+}
+
+function Read-UpdateResponse($Request) {
+    try {
+        $bytes = $Request.Task.GetAwaiter().GetResult()
+        $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xFEFF)
+        return ConvertTo-UpdateInfo $text
+    } finally { $Request.Client.Dispose() }
+}
+
+function Get-UpdateHash([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+
+function Get-AppScriptVersion([byte[]]$Bytes) {
+    if ($Bytes.Length -lt 3 -or $Bytes[0] -ne 239 -or $Bytes[1] -ne 187 -or $Bytes[2] -ne 191) {
+        throw '앱 파일의 인코딩을 확인할 수 없습니다.'
+    }
+    $source = [Text.UTF8Encoding]::new($false,$true).GetString($Bytes,3,($Bytes.Length-3))
+    $found = [regex]::Matches($source,'(?m)^\$script:Version\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''\s*$')
+    if ($found.Count -ne 1) { throw '앱 버전을 확인할 수 없습니다.' }
+    $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($source,[ref]$null,[ref]$parseErrors)
+    if ($parseErrors.Count) { throw '현재 PowerShell에서 새 앱 파일을 읽을 수 없습니다.' }
+    return $found[0].Groups[1].Value
+}
+
+function Write-UpdateStamp($AppDir,$Version) {
+    $path = [IO.Path]::Combine($AppDir,'version.txt')
+    $temp = "$path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllText($temp,$Version,[Text.Encoding]::ASCII)
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::Replace($temp,$path,[System.Management.Automation.Language.NullString]::Value)
+        } else { [IO.File]::Move($temp,$path) }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+function Restore-AppUpdate($AppDir,$Info) {
+    $path = [IO.Path]::Combine($AppDir,'DownloadsOrganizer.ps1')
+    if ((Get-UpdateHash ([IO.File]::ReadAllBytes($path))) -ne $Info.Sha256) {
+        throw '다른 버전이 이미 설치되어 이전 파일로 덮어쓰지 않았습니다.'
+    }
+    $old = [IO.File]::ReadAllBytes("$path.bak")
+    $version = Get-AppScriptVersion $old
+    if (!(Test-NewVersion $Info.Version $version)) { throw '이전 버전의 백업을 확인하세요.' }
+    [IO.File]::Replace("$path.bak",$path,[System.Management.Automation.Language.NullString]::Value)
+    Write-UpdateStamp $AppDir $version
+}
+
+function Install-AppUpdate($AppDir,$Info,[byte[]]$Bytes) {
+    if (!$Bytes.Length -or $Bytes.Length -gt 4MB -or (Get-UpdateHash $Bytes) -ne $Info.Sha256) {
+        throw '새 파일의 SHA-256이 일치하지 않습니다. 잠시 후 다시 확인하세요.'
+    }
+    if ((Get-AppScriptVersion $Bytes) -ne $Info.Version) { throw '다운로드한 앱의 버전이 일치하지 않습니다.' }
+    $path = [IO.Path]::Combine($AppDir,'DownloadsOrganizer.ps1')
+    if (Test-Path -LiteralPath ([IO.Path]::Combine($AppDir,'.git'))) {
+        throw '소스 저장소에서는 파일을 교체하지 않습니다. 설치본이나 압축을 푼 실행본을 사용하세요.'
+    }
+    foreach ($file in $path,"$path.bak",([IO.Path]::Combine($AppDir,'version.txt'))) {
+        if ([IO.File]::Exists($file) -and ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw '연결된 파일은 업데이트할 수 없습니다.'
+        }
+    }
+    $installed = Get-AppScriptVersion ([IO.File]::ReadAllBytes($path))
+    if (!(Test-NewVersion $Info.Version $installed)) { throw '이미 같거나 더 높은 버전이 설치되어 있습니다. 앱을 다시 여세요.' }
+
+    # Stage beside the executable so replacement and backup happen in one filesystem operation.
+    $temp = "$path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllBytes($temp,$Bytes)
+        [IO.File]::Replace($temp,$path,"$path.bak")
+        try { Write-UpdateStamp $AppDir $Info.Version }
+        catch {
+            Restore-AppUpdate $AppDir $Info
+            throw '버전 기록을 저장하지 못했습니다. 폴더 쓰기 권한을 확인하세요.'
+        }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
 if ($LibraryOnly) { return }
 
 # Journal palette and native controls. Keep the launcher update self-contained.
@@ -1273,7 +1397,6 @@ function New-JournalFont($Size, $Weight='Medium') {
 }
 
 $Form = [Windows.Forms.Form]::new()
-$script:Version = '1.4.0'
 $Form.Add_HandleCreated({
     $dark = 1
     [void][JournalUI.PaintKit]::DwmSetWindowAttribute($Form.Handle,20,[ref]$dark,4)
@@ -1313,6 +1436,7 @@ function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false
 }
 $Title = New-Caption '다운로드 정리' 28 20 230 44 (New-JournalFont 32 Bold) $Form.ForeColor
 $Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 64 530 24 $Form.Font $soft
+$BtnUpdate = New-Action '업데이트 확인' 450 26 166 44
 $BtnProfile = New-Action '정리 설정' 626 26 132 44
 $BtnUndo = New-Action '마지막 이동 되돌리기' 770 26 172 44 'Top,Right' $true
 $BtnOpen = New-Action '폴더 열기' 956 26 136 44
@@ -1428,13 +1552,229 @@ $BtnNone.Add_Click({ Set-Checks $false })
 
 function Set-Busy($Busy) {
     $script:Busy = $Busy
-    foreach ($c in @($BtnFolder,$BtnDefaultFolder,$BtnScan,$BtnAll,$BtnNone,$BtnUndo,$BtnProfile,$IncludeSkills,$List)) {
+    foreach ($c in @($BtnFolder,$BtnDefaultFolder,$BtnUpdate,$BtnScan,$BtnAll,$BtnNone,$BtnUndo,$BtnProfile,$IncludeSkills,$List)) {
         $c.Enabled = !$Busy
     }
     $BtnRun.Enabled = !$Busy -and $List.CheckedItems.Count -gt 0
     Update-Actions
 }
 $Form.Add_FormClosing({ if ($script:Busy) { $_.Cancel = $true } })
+
+# Only show a badge at startup. The user chooses whether to download and restart.
+function Set-UpdateBadge($Info) {
+    $available = $Info -and (Test-NewVersion $Info.Version $script:Version)
+    $BtnUpdate.Primary = [bool]$available
+    $BtnUpdate.Text = if ($available) { "새 버전 v$($Info.Version)" } else { '업데이트 확인' }
+}
+
+function Stop-BackgroundCheck {
+    if ($script:CheckTimer) {
+        $script:CheckTimer.Stop()
+        $script:CheckTimer.Dispose()
+        $script:CheckTimer = $null
+    }
+    if ($script:CheckRequest) {
+        $script:CheckRequest.Client.Dispose()
+        $script:CheckRequest = $null
+    }
+}
+
+function Start-BackgroundCheck {
+    try {
+        $script:CheckRequest = New-UpdateRequest
+        $script:CheckTimer = [Windows.Forms.Timer]::new()
+        $script:CheckTimer.Interval = 250
+        $script:CheckTimer.Add_Tick({
+            if (!$script:CheckRequest -or !$script:CheckRequest.Task.IsCompleted) { return }
+            try { Set-UpdateBadge (Read-UpdateResponse $script:CheckRequest) }
+            catch { } # Offline startup must not interrupt the organizer.
+            finally { Stop-BackgroundCheck }
+        })
+        $script:CheckTimer.Start()
+    } catch { Stop-BackgroundCheck }
+}
+
+function Start-UpdatedApp($AppDir,$State) {
+    $id = [guid]::NewGuid().ToString('N')
+    $State.Signal = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\DownloadsOrganizer-$id")
+    $app = [IO.Path]::Combine($AppDir,'DownloadsOrganizer.ps1')
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $app + '" -UpdateSignal ' + $id
+    $State.Process = Start-Process -FilePath $ps -ArgumentList $arguments -WorkingDirectory $AppDir -WindowStyle Hidden -PassThru -ErrorAction Stop
+    $State.Watch = [Diagnostics.Stopwatch]::StartNew()
+}
+
+function Show-UpdateDialog {
+    Stop-BackgroundCheck
+    $window = [Windows.Forms.Form]::new()
+    $window.Text = '업데이트 확인'
+    $window.StartPosition = 'CenterParent'
+    $window.FormBorderStyle = 'FixedDialog'
+    $window.ClientSize = [Drawing.Size]::new(620,416)
+    $window.MaximizeBox = $window.MinimizeBox = $window.ShowInTaskbar = $false
+    $window.Font = $Form.Font
+    $window.BackColor = [JournalUI.PaintKit]::Bg
+    $window.ForeColor = [JournalUI.PaintKit]::Ink
+    $window.Add_HandleCreated({
+        $dark = 1
+        [void][JournalUI.PaintKit]::DwmSetWindowAttribute($window.Handle,20,[ref]$dark,4)
+    })
+    $headingFont = New-JournalFont 24 Bold
+    $heading = New-Caption '새 버전을 확인하고 있습니다' 24 20 572 38 $headingFont $window.ForeColor -Parent $window
+    $versions = New-Caption "현재 버전    v$script:Version" 24 62 572 28 $buttonFont $accent -Parent $window
+    $details = [Windows.Forms.TextBox]::new()
+    $details.Multiline = $details.ReadOnly = $true
+    $details.BorderStyle = 'None'
+    $details.ScrollBars = 'Vertical'
+    $details.BackColor = [JournalUI.PaintKit]::Panel
+    $details.ForeColor = $window.ForeColor
+    $details.AccessibleName = '변경 내용'
+    $details.SetBounds(14,16,540,128)
+    $frame = [Windows.Forms.Panel]::new()
+    $frame.SetBounds(26,106,568,160)
+    $frame.BackColor = $details.BackColor
+    $frame.Controls.Add($details)
+    $window.Controls.Add($frame)
+    $hint = New-Caption '' 24 276 572 54 $window.Font $soft -Parent $window
+    $closeUpdate = New-Action '닫기' 292 346 110 46 -Parent $window
+    $closeUpdate.DialogResult = 'Cancel'
+    $window.CancelButton = $closeUpdate
+    $install = New-Action '확인 중' 406 346 192 46 -Parent $window
+    $install.Primary = $true
+    $install.Enabled = $false
+    $state = @{ Phase='Idle'; Replaced=$false; Request=$null; Info=$null }
+    $poll = [Windows.Forms.Timer]::new()
+    $poll.Interval = 150
+    function Close-UpdateHandles {
+        if ($state.Request) { $state.Request.Client.Dispose(); $state.Request = $null }
+        foreach ($name in 'Signal','Process','Lock') {
+            if ($state[$name]) { $state[$name].Dispose(); $state[$name] = $null }
+        }
+    }
+    function Show-UpdateFailure($Reason) {
+        $poll.Stop()
+        $heading.Text = '업데이트를 완료하지 못했습니다'
+        if ($state.Replaced) {
+            if ($state.Signal) { $state.Signal.Dispose(); $state.Signal = $null }
+            try {
+                Restore-AppUpdate $PSScriptRoot $state.Info
+                $Reason += [Environment]::NewLine + '이전 버전으로 복구했습니다.'
+            } catch { $Reason += [Environment]::NewLine + "복구 상태를 확인하세요. $($_.Exception.Message)" }
+            $state.Replaced = $false
+        }
+        Close-UpdateHandles
+        $state.Phase = 'Error'
+        $details.Text = $Reason
+        $hint.Text = '현재 창은 계속 사용할 수 있습니다.'
+        $closeUpdate.Enabled = $true
+        $install.Text = '다시 확인'
+        $install.Enabled = $true
+    }
+    function Begin-UpdateCheck {
+        $state.Phase = 'Check'
+        $heading.Text = '새 버전을 확인하고 있습니다'
+        $details.Text = 'GitHub에서 버전 정보와 변경 내용을 확인합니다.'
+        $hint.Text = '업데이트를 설치하기 전까지 앱 파일은 바뀌지 않습니다.'
+        $install.Text = '확인 중'
+        $install.Enabled = $false
+        try { $state.Request = New-UpdateRequest; $poll.Start() }
+        catch { Show-UpdateFailure '인터넷 연결을 확인하고 다시 시도하세요.' }
+    }
+    function Show-UpdateInfo($Info) {
+        $state.Info = $Info
+        Set-UpdateBadge $Info
+        $install.Enabled = $true
+        $versions.Text = "현재 버전    v$script:Version      /      공개 버전    v$($Info.Version)"
+        $details.Lines = @("v$($Info.Version) 변경 내용",'') + @($Info.Notes | ForEach-Object { "•  $_" })
+        if (Test-NewVersion $Info.Version $script:Version) {
+            $state.Phase = 'Ready'
+            $heading.Text = '새 버전을 사용할 수 있습니다'
+            $hint.Text = '재시작하면 현재 미리보기와 이번만 적용한 변경은 사라집니다.' + [Environment]::NewLine + '저장한 설정과 규칙, 이동 기록은 유지됩니다.'
+            $closeUpdate.Text = '나중에'
+            $install.Text = '업데이트 후 재시작'
+        } else {
+            $state.Phase = 'Current'
+            $heading.Text = '이미 최신 버전입니다'
+            $hint.Text = '앱을 열 때 새 버전이 있으면 상단 버튼에 표시됩니다.'
+            $closeUpdate.Visible = $false
+            $install.Text = '확인'
+        }
+    }
+    $window.Add_FormClosing({
+        if ($state.Phase -in 'Download','Restart') { $_.Cancel = $true }
+    })
+    $install.Add_Click({
+        if ($state.Phase -eq 'Current') { $window.Close(); return }
+        if ($state.Phase -eq 'Error') { Begin-UpdateCheck; return }
+        if ($state.Phase -ne 'Ready') { return }
+        $state.Phase = 'Download'
+        $heading.Text = '새 버전을 받고 있습니다'
+        $hint.Text = '받은 파일을 검증하고 현재 버전을 백업합니다.'
+        $closeUpdate.Enabled = $install.Enabled = $false
+        $install.Text = '업데이트 중'
+        try { $state.Request = New-UpdateRequest $state.Info; $poll.Start() }
+        catch { Show-UpdateFailure '새 버전을 받을 수 없습니다. 인터넷 연결을 확인하세요.' }
+    })
+    $poll.Add_Tick({
+        if ($state.Phase -eq 'Restart') {
+            if ($state.Signal.WaitOne(0)) {
+                $poll.Stop()
+                $state.Phase = 'Done'
+                $window.DialogResult = 'OK'
+            } elseif ($state.Process.HasExited -or $state.Watch.Elapsed.TotalSeconds -gt 45) {
+                Show-UpdateFailure '새 버전의 창을 열지 못했습니다.'
+            }
+            return
+        }
+        if (!$state.Request -or !$state.Request.Task.IsCompleted) { return }
+        $poll.Stop()
+        if ($state.Phase -eq 'Check') {
+            try { Show-UpdateInfo (Read-UpdateResponse $state.Request) }
+            catch { Show-UpdateFailure 'GitHub에서 버전 정보를 확인하지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요.' }
+            return
+        }
+        if ($state.Phase -ne 'Download') { return }
+        try { $bytes = $state.Request.Task.GetAwaiter().GetResult() }
+        catch { Show-UpdateFailure '새 버전을 받을 수 없습니다. 잠시 후 다시 확인하세요.'; return }
+        finally { if ($state.Request) { $state.Request.Client.Dispose(); $state.Request = $null } }
+        try {
+            $lockPath = [IO.Path]::Combine($PSScriptRoot,'DownloadsOrganizer.update.lock')
+            $state.Lock = [IO.FileStream]::new($lockPath,'CreateNew','ReadWrite','None',1,'DeleteOnClose')
+            Install-AppUpdate $PSScriptRoot $state.Info $bytes
+            $state.Replaced = $true
+            $state.Phase = 'Restart'
+            $heading.Text = '새 창을 열고 있습니다'
+            $hint.Text = '새 버전이 열리면 이 창이 자동으로 닫힙니다.'
+            Start-UpdatedApp $PSScriptRoot $state
+            $poll.Start()
+        } catch { Show-UpdateFailure $_.Exception.Message }
+    })
+    $window.Add_Shown({ Begin-UpdateCheck })
+    try {
+        if ($window.ShowDialog($Form) -eq 'OK') { $Form.Close() }
+    } finally {
+        $poll.Stop()
+        $poll.Dispose()
+        Close-UpdateHandles
+        $window.Dispose()
+        $headingFont.Dispose()
+    }
+}
+
+$BtnUpdate.Add_Click({ if (!$script:Busy) { Show-UpdateDialog } })
+$Form.Add_FormClosed({ Stop-BackgroundCheck })
+$Form.Add_Shown({
+    if ($NoShow -or $LibraryOnly) { return }
+    if (!$UpdateSignal) { Start-BackgroundCheck; return }
+    # Only acknowledge a real, fully initialized window to the old process.
+    try {
+        if ($UpdateSignal -notmatch '^[a-f0-9]{32}\z') { throw '잘못된 재시작 요청입니다.' }
+        $ready = [Threading.EventWaitHandle]::OpenExisting("Local\DownloadsOrganizer-$UpdateSignal")
+        try { [void]$ready.Set() } finally { $ready.Dispose() }
+        $Status.Text = "v$script:Version 업데이트를 완료했습니다. 저장된 설정과 규칙을 유지했습니다."
+        $Form.Activate()
+    } catch { $Form.Close() }
+})
 
 function Clear-Preview {
     $script:Reviews = [Collections.Generic.List[object]]::new()
