@@ -1130,7 +1130,7 @@ function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
 }
 
 # Keep the manifest and the executable separate. Never accept a download URL from JSON.
-$script:Version = '1.5.0'
+$script:Version = '1.5.1'
 $script:UpdateBase = 'https://raw.githubusercontent.com/openerai/downloads-organizer'
 function Test-NewVersion([string]$RemoteVersion,[string]$LocalVersion) {
     return [version]$RemoteVersion -gt [version]$LocalVersion
@@ -1435,11 +1435,11 @@ function New-Action($Text,$X,$Y,$Width,$Height,$Anchor='Top,Right',$Quiet=$false
     return $button
 }
 $Title = New-Caption '다운로드 정리' 28 20 230 44 (New-JournalFont 32 Bold) $Form.ForeColor
-$Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 64 530 24 $Form.Font $soft
-$BtnUpdate = New-Action '업데이트 확인' 450 26 166 44
-$BtnProfile = New-Action '정리 설정' 626 26 132 44
-$BtnUndo = New-Action '마지막 이동 되돌리기' 770 26 172 44 'Top,Right' $true
-$BtnOpen = New-Action '폴더 열기' 956 26 136 44
+$Subtitle = New-Caption '정리할 폴더를 창에 끌어오거나 직접 선택하세요.' 30 ($Title.Bottom + 4) 530 24 $Form.Font $soft
+$BtnUpdate = New-Action '업데이트 확인' 450 $Title.Top 166 $Title.Height
+$BtnProfile = New-Action '정리 설정' 626 $Title.Top 132 $Title.Height
+$BtnUndo = New-Action '마지막 이동 되돌리기' 770 $Title.Top 172 $Title.Height 'Top,Right' $true
+$BtnOpen = New-Action '폴더 열기' 956 $Title.Top 136 $Title.Height
 $PathLabel = New-Caption $script:Downloads 32 104 758 48 (New-JournalFont 16 SemiBold) $accent 'Top,Left,Right'
 $PathLabel.BackColor = [JournalUI.PaintKit]::Panel
 $PathLabel.Padding = [Windows.Forms.Padding]::new(16,0,12,0)

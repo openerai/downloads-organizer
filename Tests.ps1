@@ -360,6 +360,20 @@ try {
             [IO.Directory]::Delete($link,$false)
         }
     }
+    # The subtitle must never paint over or intercept clicks on the row of header buttons.
+    $originalSize = $Form.Size
+    foreach ($size in @($originalSize,[Drawing.Size]::new(1050,680),$Form.MinimumSize,$originalSize)) {
+        $Form.Size = $size
+        $Form.PerformLayout()
+        foreach ($action in $BtnUpdate,$BtnProfile,$BtnUndo,$BtnOpen) {
+            $null = $action.Handle
+            Assert-Equal ($Subtitle.Bounds.IntersectsWith($action.Bounds)) $false
+            Assert-Equal ($Title.Bounds.IntersectsWith($action.Bounds)) $false
+            $point = [Drawing.Point]::new(($action.Left+40),($action.Bottom-4))
+            Assert-Equal ($Form.GetChildAtPoint($point) -eq $action) $true
+        }
+        Assert-Equal ($Subtitle.Bottom -lt $PathLabel.Top) $true
+    }
     # A startup hint never auto-installs, and a scan cannot be interrupted by an update.
     Set-UpdateBadge ([pscustomobject]@{Version='99.0.0'})
     Assert-Equal $BtnUpdate.Primary $true
