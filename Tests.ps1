@@ -264,6 +264,43 @@ try {
         Assert-Equal $Summary.Text '이 폴더는 보호됩니다'
         Assert-Equal @(Get-RuleSuggestions $script:Downloads $script:Profile).Count 0
     }
+    # A downloaded marker must not lock Downloads itself. It stays put, and nested projects stay protected.
+    $savedDefault = $script:DefaultDownloads
+    try {
+        $inboxRoot = $script:DefaultDownloads = $script:Downloads = Join-Path $root 'Downloads'
+        foreach ($rel in 'SKILL.md','package.json','metadata.json','src\a.py','requirements.txt','clip.pdf',
+                'plain\note.pdf','app\package.json','app\read.pdf') { $null = New-Sample $rel }
+        Invoke-Scan
+        Assert-Equal (Get-RootBlock) ''
+        Assert-Equal (Get-Entry 'clip.pdf').Dest '04_문서'
+        foreach ($name in 'SKILL.md','package.json','metadata.json') { Assert-Equal (Get-Entry $name) $null }
+        Move-Plan @((Get-Entry 'clip.pdf'))
+        Assert-Equal ([IO.File]::Exists("$inboxRoot\04_문서\clip.pdf")) $true
+        Assert-Equal ([IO.File]::Exists("$inboxRoot\SKILL.md")) $true
+        Assert-Equal (Test-RouteFolder 'app\etc' 'manual') $false
+        $script:Downloads = Join-Path $inboxRoot 'plain'
+        Invoke-Scan
+        Assert-Equal $List.Items.Count 1
+        $script:Downloads = Join-Path $inboxRoot 'app'
+        Invoke-Scan
+        Assert-Equal $List.Items.Count 0
+        Assert-Equal ($Empty.Text.Contains('package.json') -and $Empty.Text.Contains($script:Downloads)) $true
+        # A deliberate opt-out or a repository still protects the whole folder.
+        $script:Downloads = $inboxRoot
+        foreach ($marker in '.organizer-ignore','.git') {
+            $null = New-Sample $marker
+            Invoke-Scan
+            Assert-Equal $List.Items.Count 0
+            Assert-Equal $Summary.Text '이 폴더는 보호됩니다'
+            Assert-Equal $Empty.Text.Contains($marker) $true
+            [IO.File]::Delete("$inboxRoot\$marker")
+        }
+        # The exemption covers only the real Downloads folder.
+        $script:DefaultDownloads = $savedDefault
+        Invoke-Scan
+        Assert-Equal $List.Items.Count 0
+        Assert-Equal $Empty.Text.Contains('SKILL.md') $true
+    } finally { $script:DefaultDownloads = $savedDefault }
     $script:Downloads = $base
     $draft = New-DefaultProfile
     $candidates = @(Get-RuleSuggestions $base $draft)

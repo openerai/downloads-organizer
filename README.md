@@ -107,7 +107,8 @@ v1.5.0 이상에서는 기존 앱의 **업데이트 확인 → 업데이트 후 
 
 ## 폴더 보호와 스킬
 
-- 날짜별 폴더나 프로젝트는 내부 파일을 이동 목록에 넣지 않습니다. 직접 선택한 경로와 상위 경로에서도 날짜 형식, `SKILL.md`, `.git`, `package.json`, `pyproject.toml`, `metadata.json` 등의 표시를 확인합니다. Unity의 `Assets`와 `ProjectSettings` 조합, ComfyUI의 `ComfyUI`와 `python_embeded` 조합, `.venv`, `node_modules`, `pom.xml` 등도 확인합니다. 모든 종류의 프로젝트를 자동으로 인식할 수는 없습니다.
+- 날짜별 폴더나 프로젝트는 내부 파일을 이동 목록에 넣지 않습니다. 직접 선택한 경로와 상위 경로에서도 날짜 형식, `SKILL.md`, `.git`, `package.json`, `pyproject.toml`, `metadata.json` 등의 표시를 확인합니다. Unity의 `Assets`와 `ProjectSettings` 조합, ComfyUI의 `ComfyUI`와 `python_embeded` 조합, `.venv`, `node_modules`, `pom.xml` 등도 확인합니다. 모든 종류의 프로젝트를 자동으로 인식할 수는 없습니다. 보호된 폴더를 스캔하면 감지한 항목과 위치를 표시합니다.
+- 기본 다운로드 폴더는 `SKILL.md`나 `package.json` 같은 파일을 직접 받아도 스캔할 수 있습니다. 이런 표시 파일은 이동하지 않고 제자리에 둡니다. `.organizer-ignore`, `.git`, `.hg`, `.svn`이 있으면 기본 다운로드 폴더도 전체를 보호합니다.
 - 별도로 보호할 작업 폴더에는 빈 `.organizer-ignore` 파일을 두세요. 저장한 HTML 옆에 같은 이름의 `_files` 폴더가 있으면 HTML도 남깁니다. 정션과 심볼릭 링크 등 연결 경로는 건너뜁니다.
 - **스킬 폴더도 통째로 이동 제안**은 기본적으로 꺼져 있습니다. 켜면 바로 아래에 `SKILL.md`가 있는 스킬을 `06_스킬-지침\기존 폴더명`으로 제안합니다. **추천 선택**에도 포함되지 않으므로 원하는 폴더만 개별 선택하세요. 날짜나 연결 경로가 포함된 스킬, 같은 이름의 목적지가 있는 스킬은 건너뜁니다.
 - 새 분류는 기존 폴더를 자동 개명하거나 재배치하지 않습니다. 이미 분산된 파일은 이전 이동 기록을 확인하세요.

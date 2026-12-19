@@ -721,26 +721,38 @@ function Test-DateFolder($Name) {
         $Name -match '^(?:19|20)\d{2}[-._년 ]+\s*(?:0?[1-9]|1[0-2])(?:월|\b|_)'
 }
 
-function Test-ProjectFolder([string]$Folder) {
-    foreach ($marker in @('SKILL.md','.git','.hg','.svn','package.json','pyproject.toml','Cargo.toml','go.mod',
-            'DownloadsOrganizer.ps1','project.godot','metadata.json','.refs','.thumbs',
-            'job.json','media_manifest.json','download_summary.csv','.organizer-ignore',
-            '.idea','.venv','node_modules','tsconfig.json','pnpm-workspace.yaml','composer.json','Gemfile',
-            'pom.xml','gradlew','build.gradle','build.gradle.kts','CMakeLists.txt','pubspec.yaml','Package.swift',
-            'Pipfile','uv.lock','poetry.lock','environment.yml','renv.lock','project.pbxproj',
-            'settings.gradle','mix.exs')) {
+$ProjectMarkers = @('SKILL.md','.git','.hg','.svn','package.json','pyproject.toml','Cargo.toml','go.mod',
+    'DownloadsOrganizer.ps1','project.godot','metadata.json','.refs','.thumbs',
+    'job.json','media_manifest.json','download_summary.csv','.organizer-ignore',
+    '.idea','.venv','node_modules','tsconfig.json','pnpm-workspace.yaml','composer.json','Gemfile',
+    'pom.xml','gradlew','build.gradle','build.gradle.kts','CMakeLists.txt','pubspec.yaml','Package.swift',
+    'Pipfile','uv.lock','poetry.lock','environment.yml','renv.lock','project.pbxproj',
+    'settings.gradle','mix.exs')
+
+# Returns the marker that makes a folder a project, or an empty string.
+function Get-ProjectMarker([string]$Folder) {
+    $markers = $ProjectMarkers
+    # Any downloaded file can land directly in Downloads. Only deliberate markers protect the whole folder there.
+    $isDefault = $Folder -eq $script:DefaultDownloads
+    if ($isDefault) { $markers = @('.organizer-ignore','.git','.hg','.svn') }
+    foreach ($marker in $markers) {
         $child = [IO.Path]::Combine($Folder,$marker)
-        if ([IO.File]::Exists($child) -or [IO.Directory]::Exists($child)) { return $true }
+        if ([IO.File]::Exists($child) -or [IO.Directory]::Exists($child)) { return $marker }
     }
+    if ($isDefault) { return '' }
     # Only inspect direct markers. A loose script or a folder named Assets alone is insufficient.
     if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'Assets')) -and
-        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'ProjectSettings'))) { return $true }
+        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'ProjectSettings'))) { return 'Assets + ProjectSettings' }
     if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'src')) -and
         ([IO.File]::Exists([IO.Path]::Combine($Folder,'requirements.txt')) -or
-         [IO.File]::Exists([IO.Path]::Combine($Folder,'Makefile')))) { return $true }
+         [IO.File]::Exists([IO.Path]::Combine($Folder,'Makefile')))) { return 'src + requirements.txt / Makefile' }
     if ([IO.Directory]::Exists([IO.Path]::Combine($Folder,'ComfyUI')) -and
-        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'python_embeded'))) { return $true }
-    return $false
+        [IO.Directory]::Exists([IO.Path]::Combine($Folder,'python_embeded'))) { return 'ComfyUI + python_embeded' }
+    return ''
+}
+
+function Test-ProjectFolder([string]$Folder) {
+    return [bool](Get-ProjectMarker $Folder)
 }
 
 function Get-RootBlock {
@@ -751,9 +763,10 @@ function Get-RootBlock {
     while ($dir -and $dir.Parent) {
         if ($dir.FullName -eq $env:USERPROFILE -and $dir.FullName -ne $script:Downloads) { break }
         if (Test-DateFolder $dir.Name) { return '날짜별 작업 폴더는 원래 구조를 유지합니다.' }
-        if ($dir.Name -match '^(00_정리로그|\.git|\.refs|\.thumbs)$|(_files|\.files|_파일)$' -or (Test-ProjectFolder $dir.FullName)) {
-            return '프로젝트, 스킬 또는 연결된 자료 폴더는 원래 구조를 유지합니다.'
-        }
+        $reason = '프로젝트, 스킬 또는 연결된 자료 폴더는 원래 구조를 유지합니다.'
+        if ($dir.Name -match '^(00_정리로그|\.git|\.refs|\.thumbs)$|(_files|\.files|_파일)$') { return $reason }
+        $marker = Get-ProjectMarker $dir.FullName
+        if ($marker) { return "$reason`r`n`r`n감지한 항목  $marker`r`n위치  $($dir.FullName)" }
         if ($dir.FullName -eq $script:DefaultDownloads -or $dir.FullName -eq $env:USERPROFILE) { break }
         $dir = $dir.Parent
     }
@@ -761,7 +774,8 @@ function Get-RootBlock {
 }
 
 function Test-LooseFile($File) {
-    if ($File.Name.StartsWith('~$') -or $File.Name -in $SkipNames -or $File.Extension -in $SkipExtensions -or
+    # Moving a marker would turn its destination into a protected project folder.
+    if ($File.Name.StartsWith('~$') -or $File.Name -in $SkipNames -or $File.Name -in $ProjectMarkers -or $File.Extension -in $SkipExtensions -or
         $File.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) { return $false }
     if ($File.Extension -in '.htm','.html','.xhtml') {
         foreach ($suffix in '_files','.files','_파일') {
@@ -1130,7 +1144,7 @@ function Get-RuleSuggestions($Folder, $Profile, $Diagnostics=@{}) {
 }
 
 # Keep the manifest and the executable separate. Never accept a download URL from JSON.
-$script:Version = '1.6.1'
+$script:Version = '1.6.2'
 $script:UpdateBase = 'https://raw.githubusercontent.com/openerai/downloads-organizer'
 function Test-NewVersion([string]$RemoteVersion,[string]$LocalVersion) {
     return [version]$RemoteVersion -gt [version]$LocalVersion
